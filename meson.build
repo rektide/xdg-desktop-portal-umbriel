@@ -237,6 +237,35 @@ if get_option('tests')
     )
     test('picker-theme', picker_theme_test)
   endif
+
+  picker_request_test = executable(
+    'picker-request-test',
+    files('tests/picker_request.cpp', 'src/picker/request.cpp'),
+    include_directories: include_directories('src'),
+    dependencies: nlohmann_json_dep,
+  )
+  test('picker-request', picker_request_test)
+
+  desktop_sessions_test = executable(
+    'desktop-sessions-test',
+    files(
+      'tests/desktop_sessions.cpp',
+      'src/dbus/session.cpp',
+      'src/dbus/screencast.cpp',
+      'src/dbus/request.cpp',
+      'src/wayland/wayland.cpp',
+      'src/pipewire/pipewire.cpp',
+      'src/loop/loop.cpp',
+    ) + protocol_sources,
+    include_directories: [include_directories('src'), include_directories('.')],
+    dependencies: [sdbus_dep, pipewire_dep, wayland_client_dep, libdrm_dep, gbm_dep, nlohmann_json_dep],
+  )
+  test(
+    'desktop-sessions',
+    find_program('dbus-run-session'),
+    args: ['--config-file=' + dbus_session_config, '--', desktop_sessions_test],
+    env: ['WAYLAND_DISPLAY=', 'PIPEWIRE_REMOTE=xdpu-nonexistent-pipewire'],
+  )
 endif
 
 # --- picker ------------------------------------------------------------------

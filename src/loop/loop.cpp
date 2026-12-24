@@ -56,12 +56,16 @@ namespace xdpu {
   }
 
   Loop::~Loop() {
-    for (const auto& [id, timer] : m_impl->timers) {
+    auto timers = std::move(m_impl->timers);
+    m_impl->timers.clear();
+    auto fds = std::move(m_impl->fds);
+    m_impl->fds.clear();
+    for (const auto& [id, timer] : timers) {
       (void)id;
       closeFd(timer.fd);
     }
-    m_impl->timers.clear();
-    m_impl->fds.clear();
+    timers.clear();
+    fds.clear();
     closeFd(m_impl->epollFd);
   }
 

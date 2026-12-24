@@ -5,6 +5,7 @@
 #include "dbus/input_capture.h"
 #include "dbus/screencast.h"
 #include "dbus/screenshot.h"
+#include "dbus/session.h"
 #include "loop/loop.h"
 #include "pipewire/pipewire.h"
 #include "umbriel/ipc.h"
@@ -55,6 +56,7 @@ namespace xdpu {
     PipeWireContext& pipewire;
     std::unique_ptr<sdbus::IConnection> connection;
     std::unique_ptr<sdbus::IObject> desktopObject;
+    std::unique_ptr<DesktopSessions> desktopSessions;
     std::unique_ptr<ScreenshotPortal> screenshot;
     std::unique_ptr<ScreenCastPortal> screencast;
     std::unique_ptr<InputCapturePortal> inputCapture;
@@ -70,10 +72,12 @@ namespace xdpu {
       std::signal(SIGPIPE, SIG_IGN);
       connection = sdbus::createSessionBusConnection(sdbus::ServiceName{kBusName});
       desktopObject = sdbus::createObject(*connection, sdbus::ObjectPath{kDesktopPath});
+      desktopSessions = std::make_unique<DesktopSessions>(loop, *connection);
 
       screenshot = std::make_unique<ScreenshotPortal>(loop, *connection, *desktopObject, this->config, wayland);
-      screencast =
-          std::make_unique<ScreenCastPortal>(loop, *connection, *desktopObject, this->config, wayland, pipewire);
+      screencast = std::make_unique<ScreenCastPortal>(
+          loop, *connection, *desktopObject, *desktopSessions, this->config, wayland, pipewire
+      );
 
       inputCapture = std::make_unique<InputCapturePortal>(loop, *connection, *desktopObject, wayland);
       globalShortcuts = std::make_unique<GlobalShortcutsPortal>(loop, *connection, *desktopObject, wayland);
@@ -99,6 +103,7 @@ namespace xdpu {
       inputCapture.reset();
       screencast.reset();
       screenshot.reset();
+      desktopSessions.reset();
       desktopObject.reset();
       connection.reset();
     }

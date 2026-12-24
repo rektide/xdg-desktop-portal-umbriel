@@ -27,6 +27,8 @@ namespace xdpu::picker {
     bool showWindows = false;
     // The portal accepts a "region" selection: an output and a rectangle in its logical coordinates.
     bool showRegion = false;
+    // The portal accepts a changeable single-source share ("dynamic": true); defaults to true when omitted.
+    bool allowDynamic = true;
     std::vector<OutputItem> outputs;
     std::vector<WindowItem> windows;
   };

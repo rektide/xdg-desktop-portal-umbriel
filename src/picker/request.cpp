@@ -24,9 +24,12 @@ namespace xdpu::picker {
       return it->get<int>();
     }
 
-    bool jsonBool(const json& object, const char* key) {
+    bool jsonBool(const json& object, const char* key, bool fallback = false) {
       const auto it = object.find(key);
-      return it != object.end() && it->is_boolean() && it->get<bool>();
+      if (it == object.end() || !it->is_boolean()) {
+        return fallback;
+      }
+      return it->get<bool>();
     }
   } // namespace
 
@@ -50,6 +53,7 @@ namespace xdpu::picker {
       }
 
       request.multiple = jsonBool(root, "multiple");
+      request.allowDynamic = jsonBool(root, "allow_dynamic", true);
 
       const auto types = root.find("types");
       if (types != root.end() && types->is_array()) {

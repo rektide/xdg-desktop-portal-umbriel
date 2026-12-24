@@ -2,6 +2,7 @@
 
 #include "dbus/frontend.h"
 #include "dbus/request.h"
+#include "dbus/session.h"
 #include "loop/loop.h"
 #include "wayland/wayland.h"
 
@@ -52,37 +53,6 @@ namespace xdpu {
 
     sdbus::Error failure(const char* message) {
       return sdbus::Error{sdbus::Error::Name{"org.freedesktop.portal.Error.Failed"}, message};
-    }
-
-    std::string applicationInstance(std::string_view path) {
-      constexpr std::string_view prefix = "/org/freedesktop/portal/desktop/session/";
-      if (!path.starts_with(prefix)) {
-        return {};
-      }
-      path.remove_prefix(prefix.size());
-      const size_t separator = path.find('/');
-      if (separator == std::string_view::npos || separator == 0 || separator > 255) {
-        return {};
-      }
-      const std::string_view component = path.substr(0, separator);
-      bool needDigit = true;
-      bool hasSeparator = false;
-      for (const char character : component) {
-        if (character >= '0' && character <= '9') {
-          needDigit = false;
-        } else if (character == '_' && !needDigit) {
-          hasSeparator = true;
-          needDigit = true;
-        } else {
-          return {};
-        }
-      }
-      if (needDigit || !hasSeparator) {
-        return {};
-      }
-      std::string sender = ":" + std::string(component);
-      std::ranges::replace(sender, '_', '.');
-      return sender;
     }
   } // namespace
 

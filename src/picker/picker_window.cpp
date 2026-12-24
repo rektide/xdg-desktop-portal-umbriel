@@ -558,7 +558,7 @@ namespace xdpu::picker {
     auto footer =
         ui::row({.align = FlexAlign::Center, .gap = Style::spaceLg, .paddingV = 16.0F, .paddingH = kPagePaddingH});
     // Several sources stay fixed: one target action cannot say which stream to replace.
-    if (!m_request.multiple) {
+    if (!m_request.multiple && m_request.allowDynamic) {
       footer->addChild(
           ui::row(
               {.align = FlexAlign::Center, .gap = Style::spaceSm},
@@ -1037,7 +1037,7 @@ namespace xdpu::picker {
     append(Kind::Window);
     append(Kind::Region);
     json response{{"selections", std::move(selections)}};
-    if (!m_request.multiple) {
+    if (!m_request.multiple && m_request.allowDynamic) {
       response["dynamic"] = m_dynamic && !regionSelected();
     }
     respond(response.dump());

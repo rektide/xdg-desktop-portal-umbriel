@@ -6,9 +6,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <map>
 #include <pipewire/stream.h>
 #include <print>
 #include <sdbus-c++/sdbus-c++.h>
+#include <set>
 #include <spa/buffer/buffer.h>
 #include <spa/buffer/meta.h>
 #include <utility>
@@ -33,6 +35,37 @@ namespace xdpu {
     }
 
   } // namespace
+
+  std::string applicationInstance(std::string_view path) {
+    constexpr std::string_view prefix = "/org/freedesktop/portal/desktop/session/";
+    if (!path.starts_with(prefix)) {
+      return {};
+    }
+    path.remove_prefix(prefix.size());
+    const size_t separator = path.find('/');
+    if (separator == std::string_view::npos || separator == 0 || separator > 255) {
+      return {};
+    }
+    const std::string_view component = path.substr(0, separator);
+    bool needDigit = true;
+    bool hasSeparator = false;
+    for (const char character : component) {
+      if (character >= '0' && character <= '9') {
+        needDigit = false;
+      } else if (character == '_' && !needDigit) {
+        hasSeparator = true;
+        needDigit = true;
+      } else {
+        return {};
+      }
+    }
+    if (needDigit || !hasSeparator) {
+      return {};
+    }
+    std::string sender = ":" + std::string(component);
+    std::ranges::replace(sender, '_', '.');
+    return sender;
+  }
 
   struct Session::Impl {
     struct StreamState : public std::enable_shared_from_this<StreamState> {
@@ -192,7 +225,8 @@ namespace xdpu {
           std::println(stderr, "session: unable to reconfigure capture stream {}", stream->nodeId());
           stop();
           if (backendClosedHandler) {
-            backendClosedHandler();
+            auto handler = std::move(backendClosedHandler);
+            handler();
           }
         }
       }
@@ -387,11 +421,20 @@ namespace xdpu {
       }
     };
 
+    const SessionOwnerKind ownerKind;
+    const uint64_t ownerEpoch;
+    std::weak_ptr<uint64_t> currentOwnerEpoch;
     std::unique_ptr<sdbus::IObject> object;
     std::string path;
     std::string appId;
+    std::string appInstance;
     ClosedHandler closedHandler;
+    std::shared_ptr<RemoteState> remoteState;
+    std::vector<TeardownHook> closeHooks;
     bool isClosed = false;
+    bool isClosing = false;
+    bool hasSelectedSources = false;
+    bool areSelectionsFrozen = false;
     uint32_t selectedSourceTypes = 1;
     bool allowMultiple = false;
     uint32_t selectedCursorMode = 1;
@@ -402,15 +445,23 @@ namespace xdpu {
     std::vector<std::shared_ptr<StreamState>> streams;
 
     Impl(
-        sdbus::IConnection& connection, const Frontend& frontend, std::string path, std::string appId,
-        ClosedHandler closedHandler
+        sdbus::IConnection& connection, const Frontend& frontend, SessionOwnerKind ownerKind, uint64_t ownerEpoch,
+        std::weak_ptr<uint64_t> currentOwnerEpoch, std::string path, std::string appId, ClosedHandler closedHandler
     )
-        : path(std::move(path)), appId(std::move(appId)), closedHandler(std::move(closedHandler)) {
+        : ownerKind(ownerKind), ownerEpoch(ownerEpoch), currentOwnerEpoch(std::move(currentOwnerEpoch)),
+          path(std::move(path)), appId(std::move(appId)), appInstance(applicationInstance(this->path)),
+          closedHandler(std::move(closedHandler)) {
       object = sdbus::createObject(connection, sdbus::ObjectPath{this->path});
       object
           ->addVTable(
               sdbus::registerMethod("Close").implementedAs([this, &frontend] {
-                frontend.require("screen cast sessions");
+                frontend.require("portal sessions");
+                if (!isCurrentEpoch()) {
+                  throw sdbus::Error{
+                      sdbus::Error::Name{"org.freedesktop.portal.Error.NotAllowed"},
+                      "Session belongs to a previous portal frontend instance"
+                  };
+                }
                 close(false);
               }),
               sdbus::registerSignal("Closed").withParameters(),
@@ -419,14 +470,33 @@ namespace xdpu {
           .forInterface(kSessionInterface);
     }
 
+    bool isCurrentEpoch() const {
+      const auto current = currentOwnerEpoch.lock();
+      return current && *current == ownerEpoch;
+    }
+
     void close(bool backend) {
       if (isClosed) {
         return;
       }
       isClosed = true;
+      isClosing = true;
+      areSelectionsFrozen = true;
+
+      if (auto state = remoteState) {
+        state->onSessionClose(backend);
+      }
+      auto hooks = std::move(closeHooks);
+      closeHooks.clear();
+      for (auto& hook : hooks) {
+        if (hook) {
+          hook(backend);
+        }
+      }
+
       clearStreams();
 
-      if (backend) {
+      if (backend && object && isCurrentEpoch()) {
         try {
           object->emitSignal("Closed").onInterface(kSessionInterface).withArguments();
         } catch (const std::exception& error) {
@@ -434,7 +504,8 @@ namespace xdpu {
         }
       }
 
-      auto handler = closedHandler;
+      auto handler = std::move(closedHandler);
+      isClosing = false;
       if (handler) {
         handler();
       }
@@ -451,25 +522,50 @@ namespace xdpu {
   };
 
   Session::Session(
-      sdbus::IConnection& connection, const Frontend& frontend, std::string path, std::string appId,
-      ClosedHandler closedHandler
+      sdbus::IConnection& connection, const Frontend& frontend, SessionOwnerKind ownerKind, uint64_t ownerEpoch,
+      std::weak_ptr<uint64_t> currentOwnerEpoch, std::string path, std::string appId, ClosedHandler closedHandler
   )
       : m_impl(
-            std::make_unique<Impl>(connection, frontend, std::move(path), std::move(appId), std::move(closedHandler))
+            std::make_unique<Impl>(
+                connection, frontend, ownerKind, ownerEpoch, std::move(currentOwnerEpoch), std::move(path),
+                std::move(appId), std::move(closedHandler)
+            )
         ) {}
 
   Session::~Session() = default;
+
+  SessionOwnerKind Session::ownerKind() const { return m_impl->ownerKind; }
+
+  uint64_t Session::ownerEpoch() const { return m_impl->ownerEpoch; }
 
   const std::string& Session::path() const { return m_impl->path; }
 
   const std::string& Session::appId() const { return m_impl->appId; }
 
+  const std::string& Session::appInstance() const { return m_impl->appInstance; }
+
   bool Session::closed() const { return m_impl->isClosed; }
+
+  void Session::setRemoteState(std::shared_ptr<RemoteState> state) { m_impl->remoteState = std::move(state); }
+
+  std::shared_ptr<Session::RemoteState> Session::remoteState() const { return m_impl->remoteState; }
+
+  void Session::addCloseHook(TeardownHook hook) {
+    if (!hook) {
+      return;
+    }
+    if (m_impl->isClosed) {
+      hook(false);
+      return;
+    }
+    m_impl->closeHooks.push_back(std::move(hook));
+  }
 
   void Session::setSelectionOptions(
       uint32_t sourceTypes, bool multiple, uint32_t cursorMode, uint32_t persistMode,
       std::vector<Selection> restoreSelections, bool restoreDynamic
   ) {
+    m_impl->hasSelectedSources = true;
     m_impl->selectedSourceTypes = (sourceTypes & 0x3U) == 0 ? 1U : (sourceTypes & 0x3U);
     m_impl->allowMultiple = multiple;
     m_impl->selectedCursorMode = cursorMode;
@@ -477,6 +573,12 @@ namespace xdpu {
     m_impl->restore = std::move(restoreSelections);
     m_impl->restoreIsDynamic = restoreDynamic;
   }
+
+  bool Session::sourcesSelected() const { return m_impl->hasSelectedSources; }
+
+  bool Session::selectionsFrozen() const { return m_impl->areSelectionsFrozen; }
+
+  void Session::freezeSelections() { m_impl->areSelectionsFrozen = true; }
 
   uint32_t Session::sourceTypes() const { return m_impl->selectedSourceTypes; }
 
@@ -499,7 +601,7 @@ namespace xdpu {
       std::unique_ptr<PipeWireStream> stream, const CaptureConstraints& constraints, const Selection& selection,
       CaptureCursorMode cursorMode, uint32_t maxFps, DynamicMode dynamicMode, ClosedHandler backendClosedHandler
   ) {
-    if (!capture || !stream || capture->stopped) {
+    if (m_impl->isClosed || !capture || !stream || capture->stopped) {
       return false;
     }
 
@@ -540,6 +642,45 @@ namespace xdpu {
     return true;
   }
 
+  void Session::superviseStreams(Loop& loop) {
+    if (m_impl->isClosed) {
+      return;
+    }
+    std::weak_ptr<Session> weakSession = weak_from_this();
+    for (const auto& state : m_impl->streams) {
+      if (!state || state->stopped || !state->stream) {
+        continue;
+      }
+      std::weak_ptr<Impl::StreamState> weakStream = state;
+      state->stream->onStateChanged = [&loop, weakSession, weakStream] {
+        const auto streamState = weakStream.lock();
+        if (!streamState || streamState->stopped || !streamState->stream) {
+          return;
+        }
+        if (!streamState->stream->failed()) {
+          return;
+        }
+        // Defer teardown out of the PipeWire state callback.
+        loop.addTimer(0, [weakSession] {
+          if (const auto live = weakSession.lock()) {
+            if (!live->closed()) {
+              live->closeByBackend();
+            }
+          }
+        });
+      };
+    }
+    if (streamsFailed()) {
+      loop.addTimer(0, [weakSession] {
+        if (const auto live = weakSession.lock()) {
+          if (!live->closed()) {
+            live->closeByBackend();
+          }
+        }
+      });
+    }
+  }
+
   std::vector<Session::StreamResult> Session::streamResults() const {
     std::vector<StreamResult> results;
     results.reserve(m_impl->streams.size());
@@ -552,14 +693,25 @@ namespace xdpu {
   }
 
   bool Session::streamsReady() const {
-    return !m_impl->streams.empty() && std::ranges::all_of(m_impl->streams, [](const auto& state) {
-      return !state->stopped && state->stream && state->stream->connected() && state->stream->nodeId() != 0;
-    });
+    if (m_impl->isClosed || m_impl->streams.empty()) {
+      return false;
+    }
+    std::set<uint32_t> nodeIds;
+    for (const auto& state : m_impl->streams) {
+      if (!state || state->stopped || !state->stream || !state->stream->connected()) {
+        return false;
+      }
+      const uint32_t id = state->stream->nodeId();
+      if (id == 0 || !nodeIds.insert(id).second) {
+        return false;
+      }
+    }
+    return true;
   }
 
   bool Session::streamsFailed() const {
     return closed() || std::ranges::any_of(m_impl->streams, [](const auto& state) {
-             return state->stopped || !state->stream || state->stream->failed();
+             return !state || state->stopped || !state->stream || state->stream->failed();
            });
   }
 
@@ -631,5 +783,260 @@ namespace xdpu {
   void Session::close() { m_impl->close(false); }
 
   void Session::closeByBackend() { m_impl->close(true); }
+
+  void Session::setClosedHandler(ClosedHandler closedHandler) { m_impl->closedHandler = std::move(closedHandler); }
+
+  bool Session::closing() const { return m_impl->isClosing; }
+
+  void Session::releaseObject() { m_impl->object.reset(); }
+
+  struct DesktopSessions::Impl {
+    Loop& loop;
+    sdbus::IConnection& connection;
+    Frontend frontend;
+    std::shared_ptr<uint64_t> ownerEpoch = std::make_shared<uint64_t>(1);
+    std::map<std::string, std::shared_ptr<Session>> sessions;
+    std::vector<int> deferredTimers;
+    std::map<uint64_t, Observer> observers;
+    uint64_t nextObserverId = 1;
+
+    Impl(Loop& loop, sdbus::IConnection& connection)
+        : loop(loop), connection(connection),
+          frontend(connection, [this](const std::string& name, const std::string& owner, bool frontendChanged) {
+            handleNameOwnerChanged(name, owner, frontendChanged);
+          }) {}
+
+    ~Impl() {
+      for (const int timer : deferredTimers) {
+        loop.removeTimer(timer);
+      }
+      deferredTimers.clear();
+      observers.clear();
+      std::vector<std::shared_ptr<Session>> remaining;
+      remaining.reserve(sessions.size());
+      for (auto& [path, session] : sessions) {
+        (void)path;
+        if (session) {
+          remaining.push_back(std::move(session));
+        }
+      }
+      sessions.clear();
+      for (const auto& session : remaining) {
+        session->close();
+        session->releaseObject();
+      }
+    }
+
+    std::vector<Observer> snapshotObservers() const {
+      std::vector<Observer> list;
+      list.reserve(observers.size());
+      for (const auto& [id, observer] : observers) {
+        (void)id;
+        list.push_back(observer);
+      }
+      return list;
+    }
+
+    void defer(std::function<void()> callback) {
+      const auto id = std::make_shared<int>(0);
+      *id = loop.addTimer(0, [this, id, callback = std::move(callback)] {
+        std::erase(deferredTimers, *id);
+        callback();
+      });
+      if (*id != 0) {
+        deferredTimers.push_back(*id);
+      }
+    }
+
+    void handleNameOwnerChanged(const std::string& name, const std::string& owner, bool frontendChanged) {
+      if (frontendChanged) {
+        ++(*ownerEpoch);
+        std::vector<std::shared_ptr<Session>> existing;
+        existing.reserve(sessions.size());
+        for (const auto& [path, session] : sessions) {
+          (void)path;
+          if (session && !session->closed()) {
+            existing.push_back(session);
+          }
+        }
+        // Frontend departed or changed owner: run teardown without signalling the departed owner.
+        for (const auto& session : existing) {
+          session->close();
+        }
+        const uint64_t epoch = *ownerEpoch;
+        for (const auto& observer : snapshotObservers()) {
+          if (observer.onFrontendChanged) {
+            observer.onFrontendChanged(epoch);
+          }
+        }
+        return;
+      }
+
+      if (owner.empty() && !name.empty()) {
+        std::vector<std::shared_ptr<Session>> matching;
+        for (const auto& [path, session] : sessions) {
+          (void)path;
+          if (session && !session->closed() && !session->appInstance().empty() && session->appInstance() == name) {
+            matching.push_back(session);
+          }
+        }
+        for (const auto& session : matching) {
+          session->closeByBackend();
+        }
+        for (const auto& observer : snapshotObservers()) {
+          if (observer.onBusNameVanished) {
+            observer.onBusNameVanished(name);
+          }
+        }
+      }
+    }
+
+    void onSessionClosed(const std::string& path, const std::weak_ptr<Session>& weakSession) {
+      if (const auto session = weakSession.lock()) {
+        for (const auto& observer : snapshotObservers()) {
+          if (observer.onSessionClosing) {
+            observer.onSessionClosing(session);
+          }
+        }
+      }
+      // Compare live weak_ptr identity before erasing so a closed session's deferred cleanup
+      // can never erase a newer Session registered at the same path.
+      defer([this, path, weakSession] {
+        if (const auto target = weakSession.lock()) {
+          if (const auto current = sessions.find(path); current != sessions.end() && current->second == target) {
+            sessions.erase(current);
+          }
+        }
+        for (const auto& observer : snapshotObservers()) {
+          if (observer.onSessionErased) {
+            observer.onSessionErased();
+          }
+        }
+      });
+    }
+
+    std::shared_ptr<Session> create(SessionOwnerKind ownerKind, const std::string& path, const std::string& appId) {
+      if (path.empty()) {
+        return nullptr;
+      }
+      if (const auto existing = sessions.find(path); existing != sessions.end()) {
+        if (!existing->second->closed() || existing->second->closing()) {
+          return nullptr;
+        }
+        // The previous session at this path already finished closing and is only awaiting deferred erasure.
+        // Release its D-Bus object so the replacement can register cleanly at path; the stale deferred timer
+        // checks weak_ptr identity and will leave the replacement untouched.
+        existing->second->releaseObject();
+        sessions.erase(existing);
+      }
+
+      auto session = std::make_shared<Session>(connection, frontend, ownerKind, *ownerEpoch, ownerEpoch, path, appId);
+      std::weak_ptr<Session> weakSession = session;
+      session->setClosedHandler([this, path, weakSession] { onSessionClosed(path, weakSession); });
+      sessions.emplace(path, session);
+      return session;
+    }
+
+    std::shared_ptr<Session> findAnyOwner(const std::string& path, const std::string& appId) const {
+      const auto found = sessions.find(path);
+      if (found == sessions.end()) {
+        return nullptr;
+      }
+      const auto& session = found->second;
+      if (!session || session->closed() || session->ownerEpoch() != *ownerEpoch || session->appId() != appId) {
+        return nullptr;
+      }
+      return session;
+    }
+
+    std::shared_ptr<Session> find(const std::string& path, const std::string& appId, SessionOwnerKind ownerKind) const {
+      auto session = findAnyOwner(path, appId);
+      if (!session || session->ownerKind() != ownerKind) {
+        return nullptr;
+      }
+      return session;
+    }
+  };
+
+  DesktopSessions::DesktopSessions(Loop& loop, sdbus::IConnection& connection)
+      : m_impl(std::make_unique<Impl>(loop, connection)) {}
+
+  DesktopSessions::~DesktopSessions() = default;
+
+  const Frontend& DesktopSessions::frontend() const { return m_impl->frontend; }
+
+  uint64_t DesktopSessions::ownerEpoch() const { return *m_impl->ownerEpoch; }
+
+  size_t DesktopSessions::size() const {
+    return static_cast<size_t>(std::ranges::count_if(m_impl->sessions, [this](const auto& entry) {
+      return entry.second && !entry.second->closed() && entry.second->ownerEpoch() == *m_impl->ownerEpoch;
+    }));
+  }
+
+  size_t DesktopSessions::sizeForOwner(SessionOwnerKind ownerKind) const {
+    return static_cast<size_t>(std::ranges::count_if(m_impl->sessions, [this, ownerKind](const auto& entry) {
+      return entry.second
+          && !entry.second->closed()
+          && entry.second->ownerEpoch() == *m_impl->ownerEpoch
+          && entry.second->ownerKind() == ownerKind;
+    }));
+  }
+
+  std::shared_ptr<Session>
+  DesktopSessions::create(SessionOwnerKind ownerKind, const std::string& path, const std::string& appId) {
+    return m_impl->create(ownerKind, path, appId);
+  }
+
+  std::shared_ptr<Session>
+  DesktopSessions::find(const std::string& path, const std::string& appId, SessionOwnerKind ownerKind) const {
+    return m_impl->find(path, appId, ownerKind);
+  }
+
+  std::shared_ptr<Session> DesktopSessions::findAnyOwner(const std::string& path, const std::string& appId) const {
+    return m_impl->findAnyOwner(path, appId);
+  }
+
+  void DesktopSessions::forEach(
+      SessionOwnerKind ownerKind, const std::function<void(const std::shared_ptr<Session>&)>& fn
+  ) const {
+    if (!fn) {
+      return;
+    }
+    std::vector<std::shared_ptr<Session>> snapshot;
+    for (const auto& [path, session] : m_impl->sessions) {
+      (void)path;
+      if (session
+          && !session->closed()
+          && session->ownerEpoch() == *m_impl->ownerEpoch
+          && session->ownerKind() == ownerKind) {
+        snapshot.push_back(session);
+      }
+    }
+    for (const auto& session : snapshot) {
+      fn(session);
+    }
+  }
+
+  bool DesktopSessions::anyOf(SessionOwnerKind ownerKind, const std::function<bool(const Session&)>& predicate) const {
+    if (!predicate) {
+      return false;
+    }
+    return std::ranges::any_of(m_impl->sessions, [this, ownerKind, &predicate](const auto& entry) {
+      const auto& session = entry.second;
+      return session
+          && !session->closed()
+          && session->ownerEpoch() == *m_impl->ownerEpoch
+          && session->ownerKind() == ownerKind
+          && predicate(*session);
+    });
+  }
+
+  uint64_t DesktopSessions::addObserver(Observer observer) {
+    const uint64_t id = m_impl->nextObserverId++;
+    m_impl->observers.emplace(id, std::move(observer));
+    return id;
+  }
+
+  void DesktopSessions::removeObserver(uint64_t id) { m_impl->observers.erase(id); }
 
 } // namespace xdpu

@@ -8,10 +8,12 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace xdpu {
 
+  class DesktopSessions;
   class Loop;
   class PipeWireStream;
 
@@ -33,7 +35,17 @@ namespace xdpu {
     return std::nullopt;
   }
 
-  class Session {
+  enum class SessionOwnerKind : uint8_t {
+    ScreenCast,
+    RemoteDesktop,
+  };
+
+  // Extracts the D-Bus unique name (":1.42") from a portal session object path
+  // ("/org/freedesktop/portal/desktop/session/1_42/token"), or returns empty if the
+  // path does not carry a valid unique-name sender component.
+  std::string applicationInstance(std::string_view path);
+
+  class Session : public std::enable_shared_from_this<Session> {
   public:
     enum class DynamicMode : uint8_t {
       Static,
@@ -72,11 +84,20 @@ namespace xdpu {
       std::string mappingId;
     };
 
+    // Polymorphic attachment owned by a RemoteDesktop-owned Session.
+    struct RemoteState {
+      virtual ~RemoteState() = default;
+      // Always invoked on Session closure (both frontend Session.Close / close() and closeByBackend()),
+      // immediately after the session is marked closed and before streams are cleared or Closed() is emitted.
+      virtual void onSessionClose(bool backendInitiated) = 0;
+    };
+
     using ClosedHandler = std::function<void()>;
+    using TeardownHook = std::function<void(bool backendInitiated)>;
 
     Session(
-        sdbus::IConnection& connection, const Frontend& frontend, std::string path, std::string appId,
-        ClosedHandler closedHandler
+        sdbus::IConnection& connection, const Frontend& frontend, SessionOwnerKind ownerKind, uint64_t ownerEpoch,
+        std::weak_ptr<uint64_t> currentOwnerEpoch, std::string path, std::string appId, ClosedHandler closedHandler = {}
     );
     ~Session();
 
@@ -85,14 +106,24 @@ namespace xdpu {
     Session(Session&&) = delete;
     Session& operator=(Session&&) = delete;
 
+    SessionOwnerKind ownerKind() const;
+    uint64_t ownerEpoch() const;
     const std::string& path() const;
     const std::string& appId() const;
+    const std::string& appInstance() const;
     bool closed() const;
+
+    void setRemoteState(std::shared_ptr<RemoteState> state);
+    std::shared_ptr<RemoteState> remoteState() const;
+    void addCloseHook(TeardownHook hook);
 
     void setSelectionOptions(
         uint32_t sourceTypes, bool multiple, uint32_t cursorMode, uint32_t persistMode,
         std::vector<Selection> restoreSelections, bool restoreDynamic
     );
+    bool sourcesSelected() const;
+    bool selectionsFrozen() const;
+    void freezeSelections();
     uint32_t sourceTypes() const;
     bool multiple() const;
     uint32_t cursorMode() const;
@@ -108,6 +139,8 @@ namespace xdpu {
         std::unique_ptr<PipeWireStream> stream, const CaptureConstraints& constraints, const Selection& selection,
         CaptureCursorMode cursorMode, uint32_t maxFps, DynamicMode dynamicMode, ClosedHandler backendClosedHandler
     );
+    // Transfers post-Start PipeWire stream error/disconnect supervision onto this live Session.
+    void superviseStreams(Loop& loop);
     std::vector<StreamResult> streamResults() const;
     bool streamsReady() const;
     bool streamsFailed() const;
@@ -122,6 +155,58 @@ namespace xdpu {
     void clearStreams();
     void close();
     void closeByBackend();
+
+  private:
+    friend class DesktopSessions;
+
+    void setClosedHandler(ClosedHandler closedHandler);
+    bool closing() const;
+    void releaseObject();
+
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+  };
+
+  // Shared session registry owned by DbusPortal::Impl and used by ScreenCastPortal and RemoteDesktopPortal.
+  // Owns the single Frontend tracker that outlives every registered Session and tracks frontend owner epochs.
+  class DesktopSessions {
+  public:
+    struct Observer {
+      std::function<void(const std::shared_ptr<Session>&)> onSessionClosing;
+      std::function<void()> onSessionErased;
+      std::function<void(uint64_t newEpoch)> onFrontendChanged;
+      std::function<void(const std::string& name)> onBusNameVanished;
+    };
+
+    DesktopSessions(Loop& loop, sdbus::IConnection& connection);
+    ~DesktopSessions();
+
+    DesktopSessions(const DesktopSessions&) = delete;
+    DesktopSessions& operator=(const DesktopSessions&) = delete;
+    DesktopSessions(DesktopSessions&&) = delete;
+    DesktopSessions& operator=(DesktopSessions&&) = delete;
+
+    const Frontend& frontend() const;
+    uint64_t ownerEpoch() const;
+    size_t size() const;
+    size_t sizeForOwner(SessionOwnerKind ownerKind) const;
+
+    // Creates and registers a new Session at path. Returns nullptr on a live path collision
+    // without closing or mutating the existing live Session.
+    [[nodiscard]] std::shared_ptr<Session>
+    create(SessionOwnerKind ownerKind, const std::string& path, const std::string& appId);
+
+    // Finds a live Session in the current frontend epoch matching path, appId (including empty), and ownerKind.
+    std::shared_ptr<Session> find(const std::string& path, const std::string& appId, SessionOwnerKind ownerKind) const;
+
+    // Finds a live Session in the current frontend epoch matching path and appId regardless of ownerKind.
+    std::shared_ptr<Session> findAnyOwner(const std::string& path, const std::string& appId) const;
+
+    void forEach(SessionOwnerKind ownerKind, const std::function<void(const std::shared_ptr<Session>&)>& fn) const;
+    bool anyOf(SessionOwnerKind ownerKind, const std::function<bool(const Session&)>& predicate) const;
+
+    uint64_t addObserver(Observer observer);
+    void removeObserver(uint64_t id);
 
   private:
     struct Impl;
