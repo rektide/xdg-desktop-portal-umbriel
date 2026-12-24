@@ -3,12 +3,14 @@
 #include "config/config.h"
 #include "dbus/global_shortcuts.h"
 #include "dbus/input_capture.h"
+#include "dbus/remote_desktop.h"
 #include "dbus/screencast.h"
 #include "dbus/screenshot.h"
 #include "dbus/session.h"
 #include "loop/loop.h"
 #include "pipewire/pipewire.h"
 #include "umbriel/ipc.h"
+#include "wayland/remote_desktop.h"
 #include "wayland/wayland.h"
 
 #include <csignal>
@@ -59,6 +61,8 @@ namespace xdpu {
     std::unique_ptr<DesktopSessions> desktopSessions;
     std::unique_ptr<ScreenshotPortal> screenshot;
     std::unique_ptr<ScreenCastPortal> screencast;
+    std::unique_ptr<WaylandRemoteDesktopBridge> remoteDesktopBridge;
+    std::unique_ptr<RemoteDesktopPortal> remoteDesktop;
     std::unique_ptr<InputCapturePortal> inputCapture;
     std::unique_ptr<GlobalShortcutsPortal> globalShortcuts;
     int busFd = -1;
@@ -77,6 +81,10 @@ namespace xdpu {
       screenshot = std::make_unique<ScreenshotPortal>(loop, *connection, *desktopObject, this->config, wayland);
       screencast = std::make_unique<ScreenCastPortal>(
           loop, *connection, *desktopObject, *desktopSessions, this->config, wayland, pipewire
+      );
+      remoteDesktopBridge = std::make_unique<WaylandRemoteDesktopBridge>(wayland);
+      remoteDesktop = std::make_unique<RemoteDesktopPortal>(
+          loop, *connection, *desktopObject, *desktopSessions, *screencast, *remoteDesktopBridge
       );
 
       inputCapture = std::make_unique<InputCapturePortal>(loop, *connection, *desktopObject, wayland);
@@ -101,6 +109,8 @@ namespace xdpu {
       }
       globalShortcuts.reset();
       inputCapture.reset();
+      remoteDesktop.reset();
+      remoteDesktopBridge.reset();
       screencast.reset();
       screenshot.reset();
       desktopSessions.reset();

@@ -19,6 +19,7 @@ struct ext_image_copy_capture_session_v1;
 struct ext_image_copy_capture_frame_v1;
 
 struct ext_image_copy_capture_cursor_session_v1;
+struct umbriel_remote_desktop_manager_v1;
 namespace xdpu {
 
   class Loop;
@@ -38,6 +39,17 @@ namespace xdpu {
     int32_t logicalY = 0;
     int32_t logicalWidth = 0;
     int32_t logicalHeight = 0;
+  };
+
+  struct ResolvedOutput {
+    wl_output* output = nullptr;
+    uint64_t generation = 0;
+    std::string name;
+    int32_t x = 0;
+    int32_t y = 0;
+    int32_t width = 0;
+    int32_t height = 0;
+    bool logicalSettled = false;
   };
 
   // A rectangle in an output's logical coordinates, with its origin at the output's top-left corner.
@@ -131,6 +143,10 @@ namespace xdpu {
 
     wl_display* display() const;
     bool connected() const;
+    bool hasRemoteDesktop() const;
+    umbriel_remote_desktop_manager_v1* remoteDesktopManager() const;
+    void setRemoteDesktopUnavailableHandler(std::function<void()> handler);
+    std::optional<ResolvedOutput> resolveOutput(std::string_view name) const;
     const std::vector<OutputInfo>& outputs() const;
     const std::vector<ToplevelInfo>& toplevels() const;
     // Compositor-reported focused output, marked `"focused": true` in the chooser request.

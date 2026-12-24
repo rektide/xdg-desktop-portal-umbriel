@@ -20,6 +20,7 @@
 #include <sys/epoll.h>
 #include <sys/mman.h>
 #include <umbriel-output-region-capture-v1-client-protocol.h>
+#include <umbriel-remote-desktop-v1-client-protocol.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <utility>
@@ -44,8 +45,12 @@ namespace xdpu {
       Impl* owner = nullptr;
       OutputInfo info;
       uint32_t registryName = 0;
+      uint64_t generation = 0;
       uint32_t transform = 0;
       uint32_t pendingTransform = 0;
+      bool hasLogicalPosition = false;
+      bool hasLogicalSize = false;
+      bool logicalSettled = false;
     };
 
     struct ToplevelState {
@@ -72,6 +77,10 @@ namespace xdpu {
     ext_image_copy_capture_manager_v1* captureManager = nullptr;
     ext_foreign_toplevel_list_v1* toplevelList = nullptr;
     zxdg_output_manager_v1* xdgOutputManager = nullptr;
+    umbriel_remote_desktop_manager_v1* remoteDesktopManager = nullptr;
+    uint32_t remoteDesktopManagerName = 0;
+    std::function<void()> remoteDesktopUnavailableHandler;
+    uint64_t nextOutputGeneration = 1;
 
     int displayFdId = 0;
     bool preparedRead = false;
@@ -124,6 +133,9 @@ namespace xdpu {
       }
       disconnected = true;
       cancelPreparedRead();
+      if (auto handler = remoteDesktopUnavailableHandler) {
+        handler();
+      }
       std::println(stderr, "wayland: compositor connection closed");
       loop.quit();
     }
@@ -211,7 +223,7 @@ namespace xdpu {
       return iter == outputStates.end() ? nullptr : iter->second.get();
     }
 
-    OutputState* findOutput(const std::string& name) const {
+    OutputState* findOutput(std::string_view name) const {
       for (const auto& [object, state] : outputStates) {
         (void)object;
         const std::string& stateName = state->info.name;
@@ -233,6 +245,14 @@ namespace xdpu {
     }
 
     void destroyObjects() {
+      if (auto handler = std::exchange(remoteDesktopUnavailableHandler, {})) {
+        handler();
+      }
+      if (remoteDesktopManager != nullptr) {
+        umbriel_remote_desktop_manager_v1_destroy(remoteDesktopManager);
+        remoteDesktopManager = nullptr;
+        remoteDesktopManagerName = 0;
+      }
       for (auto& [handle, state] : toplevelStates) {
         (void)state;
         ext_foreign_toplevel_handle_v1_destroy(handle);
@@ -413,6 +433,14 @@ namespace xdpu {
         return;
       }
       state->info.name = state->info.name.empty() ? "output-" + std::to_string(state->registryName) : state->info.name;
+      if (state->hasLogicalPosition
+          && state->hasLogicalSize
+          && state->info.logicalWidth > 0
+          && state->info.logicalHeight > 0) {
+        state->logicalSettled = true;
+      } else if (state->xdgOutput != nullptr) {
+        state->logicalSettled = false;
+      }
       impl->rebuildOutputs();
       if (state->transform == state->pendingTransform) {
         return;
@@ -480,17 +508,26 @@ namespace xdpu {
       auto* state = static_cast<WaylandContext::Impl::OutputState*>(data);
       state->info.logicalX = x;
       state->info.logicalY = y;
+      state->hasLogicalPosition = true;
+      state->logicalSettled = false;
     }
 
     void onXdgOutputLogicalSize(void* data, zxdg_output_v1* /*xdgOutput*/, int32_t width, int32_t height) {
       auto* state = static_cast<WaylandContext::Impl::OutputState*>(data);
       state->info.logicalWidth = width;
       state->info.logicalHeight = height;
+      state->hasLogicalSize = true;
+      state->logicalSettled = false;
     }
 
     // Versions before 3 apply xdg-output state here instead of on wl_output.done.
     void onXdgOutputDone(void* data, zxdg_output_v1* /*xdgOutput*/) {
-      static_cast<WaylandContext::Impl::OutputState*>(data)->owner->rebuildOutputs();
+      auto* state = static_cast<WaylandContext::Impl::OutputState*>(data);
+      state->logicalSettled = state->hasLogicalPosition
+          && state->hasLogicalSize
+          && state->info.logicalWidth > 0
+          && state->info.logicalHeight > 0;
+      state->owner->rebuildOutputs();
     }
 
     void onXdgOutputName(void* /*data*/, zxdg_output_v1* /*xdgOutput*/, const char* /*name*/) {}
@@ -1032,6 +1069,7 @@ namespace xdpu {
         state->output = output;
         state->owner = impl;
         state->registryName = name;
+        state->generation = impl->nextOutputGeneration++;
         wl_output_add_listener(output, &kOutputListener, impl);
         attachXdgOutput(*impl, *state);
         impl->outputStates.emplace(output, std::move(state));
@@ -1053,6 +1091,15 @@ namespace xdpu {
         impl->regionSourceManager = static_cast<umbriel_output_region_capture_manager_v1*>(
             wl_registry_bind(registry, name, &umbriel_output_region_capture_manager_v1_interface, std::min(version, 1U))
         );
+        return;
+      }
+      if (iface == umbriel_remote_desktop_manager_v1_interface.name
+          && impl->remoteDesktopManager == nullptr
+          && version >= 1) {
+        impl->remoteDesktopManager = static_cast<umbriel_remote_desktop_manager_v1*>(
+            wl_registry_bind(registry, name, &umbriel_remote_desktop_manager_v1_interface, 1U)
+        );
+        impl->remoteDesktopManagerName = name;
         return;
       }
       if (iface == ext_output_image_capture_source_manager_v1_interface.name) {
@@ -1103,6 +1150,15 @@ namespace xdpu {
           impl->seat = nullptr;
         }
         impl->seatRegistryName = 0;
+        return;
+      }
+      if (impl->remoteDesktopManager != nullptr && name == impl->remoteDesktopManagerName) {
+        umbriel_remote_desktop_manager_v1_destroy(impl->remoteDesktopManager);
+        impl->remoteDesktopManager = nullptr;
+        impl->remoteDesktopManagerName = 0;
+        if (auto handler = impl->remoteDesktopUnavailableHandler) {
+          handler();
+        }
         return;
       }
       for (auto iter = impl->outputStates.begin(); iter != impl->outputStates.end(); ++iter) {
@@ -1206,6 +1262,35 @@ namespace xdpu {
   wl_display* WaylandContext::display() const { return m_impl->display; }
 
   bool WaylandContext::connected() const { return m_impl->display != nullptr && !m_impl->disconnected; }
+
+  bool WaylandContext::hasRemoteDesktop() const { return connected() && m_impl->remoteDesktopManager != nullptr; }
+
+  umbriel_remote_desktop_manager_v1* WaylandContext::remoteDesktopManager() const {
+    return connected() ? m_impl->remoteDesktopManager : nullptr;
+  }
+
+  void WaylandContext::setRemoteDesktopUnavailableHandler(std::function<void()> handler) {
+    m_impl->remoteDesktopUnavailableHandler = std::move(handler);
+  }
+
+  std::optional<ResolvedOutput> WaylandContext::resolveOutput(std::string_view name) const {
+    const Impl::OutputState* state = m_impl->findOutput(name);
+    if (state == nullptr) {
+      return std::nullopt;
+    }
+    const std::string resolvedName =
+        state->info.name.empty() ? "output-" + std::to_string(state->registryName) : state->info.name;
+    return ResolvedOutput{
+        .output = state->output,
+        .generation = state->generation,
+        .name = resolvedName,
+        .x = state->logicalSettled ? state->info.logicalX : 0,
+        .y = state->logicalSettled ? state->info.logicalY : 0,
+        .width = state->logicalSettled ? state->info.logicalWidth : 0,
+        .height = state->logicalSettled ? state->info.logicalHeight : 0,
+        .logicalSettled = state->logicalSettled,
+    };
+  }
 
   const std::vector<OutputInfo>& WaylandContext::outputs() const { return m_impl->outputs; }
 

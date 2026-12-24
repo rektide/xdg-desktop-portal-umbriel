@@ -45,6 +45,7 @@ protocols = {
   'umbriel-input-capture-v1':     meson.current_source_dir() / 'protocols/umbriel-input-capture-v1.xml',
   'umbriel-global-shortcuts-v1':  meson.current_source_dir() / 'protocols/umbriel-global-shortcuts-v1.xml',
   'umbriel-output-region-capture-v1': meson.current_source_dir() / 'protocols/umbriel-output-region-capture-v1.xml',
+  'umbriel-remote-desktop-v1':    meson.current_source_dir() / 'protocols/umbriel-remote-desktop-v1.xml',
 }
 
 protocol_sources = []
@@ -94,12 +95,14 @@ daemon_sources = files(
   'src/dbus/input_capture.cpp',
   'src/dbus/global_shortcuts.cpp',
   'src/dbus/global_shortcuts_credentials.cpp',
+  'src/dbus/remote_desktop.cpp',
   'src/dbus/screenshot.cpp',
   'src/dbus/screencast.cpp',
   'src/dbus/request.cpp',
   'src/dbus/session.cpp',
   'src/wayland/wayland.cpp',
   'src/wayland/global_shortcuts.cpp',
+  'src/wayland/remote_desktop.cpp',
   'src/pipewire/pipewire.cpp',
   'src/umbriel/ipc.cpp',
 )
@@ -264,6 +267,54 @@ if get_option('tests')
     'desktop-sessions',
     find_program('dbus-run-session'),
     args: ['--config-file=' + dbus_session_config, '--', desktop_sessions_test],
+    env: ['WAYLAND_DISPLAY=', 'PIPEWIRE_REMOTE=xdpu-nonexistent-pipewire'],
+  )
+
+  remote_desktop_server_h = custom_target(
+    'remote-desktop-server-protocol.h',
+    input: protocols['umbriel-remote-desktop-v1'],
+    output: 'remote-desktop-server-protocol.h',
+    command: [wayland_scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+  )
+  xdg_output_server_h = custom_target(
+    'xdg-output-unstable-v1-server-protocol.h',
+    input: protocols['xdg-output-unstable-v1'],
+    output: 'xdg-output-unstable-v1-server-protocol.h',
+    command: [wayland_scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+  )
+  remote_desktop_portal_test = executable(
+    'remote-desktop-portal-test',
+    files(
+      'tests/remote_desktop_portal.cpp',
+      'src/dbus/remote_desktop.cpp',
+      'src/dbus/session.cpp',
+      'src/dbus/screencast.cpp',
+      'src/dbus/request.cpp',
+      'src/wayland/remote_desktop.cpp',
+      'src/wayland/wayland.cpp',
+      'src/pipewire/pipewire.cpp',
+      'src/loop/loop.cpp',
+    ) + protocol_sources + [remote_desktop_server_h, xdg_output_server_h],
+    include_directories: [include_directories('src'), include_directories('.')],
+    dependencies: [
+      sdbus_dep,
+      pipewire_dep,
+      wayland_client_dep,
+      dependency('wayland-server'),
+      libdrm_dep,
+      gbm_dep,
+      nlohmann_json_dep,
+    ],
+  )
+  test(
+    'remote-desktop-portal',
+    find_program('dbus-run-session'),
+    args: [
+      '--config-file=' + dbus_session_config,
+      '--',
+      remote_desktop_portal_test,
+      meson.project_source_root() / 'data/interfaces/org.freedesktop.impl.portal.RemoteDesktop.xml',
+    ],
     env: ['WAYLAND_DISPLAY=', 'PIPEWIRE_REMOTE=xdpu-nonexistent-pipewire'],
   )
 endif
