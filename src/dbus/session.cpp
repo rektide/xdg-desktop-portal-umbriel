@@ -949,6 +949,18 @@ namespace xdpu {
       return session;
     }
 
+    std::shared_ptr<Session> findByPath(const std::string& path, SessionOwnerKind ownerKind) const {
+      const auto found = sessions.find(path);
+      if (found == sessions.end()) {
+        return nullptr;
+      }
+      const auto& session = found->second;
+      if (!session || session->closed() || session->ownerEpoch() != *ownerEpoch || session->ownerKind() != ownerKind) {
+        return nullptr;
+      }
+      return session;
+    }
+
     std::shared_ptr<Session> find(const std::string& path, const std::string& appId, SessionOwnerKind ownerKind) const {
       auto session = findAnyOwner(path, appId);
       if (!session || session->ownerKind() != ownerKind) {
@@ -990,6 +1002,10 @@ namespace xdpu {
   std::shared_ptr<Session>
   DesktopSessions::find(const std::string& path, const std::string& appId, SessionOwnerKind ownerKind) const {
     return m_impl->find(path, appId, ownerKind);
+  }
+
+  std::shared_ptr<Session> DesktopSessions::findByPath(const std::string& path, SessionOwnerKind ownerKind) const {
+    return m_impl->findByPath(path, ownerKind);
   }
 
   std::shared_ptr<Session> DesktopSessions::findAnyOwner(const std::string& path, const std::string& appId) const {

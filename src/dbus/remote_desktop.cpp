@@ -4,8 +4,10 @@
 #include "loop/loop.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sdbus-c++/sdbus-c++.h>
@@ -21,9 +23,14 @@ namespace xdpu {
 
     constexpr char kInterface[] = "org.freedesktop.impl.portal.RemoteDesktop";
     constexpr uint32_t kPortalVersion = 2;
-    constexpr uint32_t kAvailableDeviceTypes = 3; // Keyboard (1) | Pointer (2)
-    constexpr uint32_t kKnownDeviceTypes = 7;     // Keyboard (1) | Pointer (2) | Touchscreen (4)
+    constexpr uint32_t kDeviceKeyboard = 1;
+    constexpr uint32_t kDevicePointer = 2;
+    constexpr uint32_t kAvailableDeviceTypes = kDeviceKeyboard | kDevicePointer;
+    constexpr uint32_t kKnownDeviceTypes = 7; // Keyboard (1) | Pointer (2) | Touchscreen (4)
     constexpr uint32_t kSourceMonitor = 1;
+    constexpr uint32_t kAxisVertical = 0;
+    constexpr uint32_t kAxisHorizontal = 1;
+    constexpr double kMaxWlFixed = 8000000.0;
     constexpr char kRestoreVendor[] = "umbriel-remote-desktop";
     constexpr uint32_t kRestoreVersion = 1;
     constexpr size_t kRestoreCredentialLimit = 4096;
@@ -32,6 +39,8 @@ namespace xdpu {
 
     using RestoreTuple = sdbus::Struct<std::string, uint32_t, sdbus::Variant>;
     using FdResponse = sdbus::Result<sdbus::UnixFd>;
+
+    bool isValidWlFixed(double value) { return std::isfinite(value) && std::fabs(value) <= kMaxWlFixed; }
 
     template <typename T>
     bool strictOptionValue(const PortalResults& options, const std::string& key, std::optional<T>& out) {
@@ -53,6 +62,14 @@ namespace xdpu {
 
     sdbus::Error failedError(const char* message) {
       return sdbus::Error{sdbus::Error::Name{"org.freedesktop.portal.Error.Failed"}, message};
+    }
+
+    sdbus::Error notAllowedError(const char* message) {
+      return sdbus::Error{sdbus::Error::Name{"org.freedesktop.portal.Error.NotAllowed"}, message};
+    }
+
+    sdbus::Error invalidArgumentError(const char* message) {
+      return sdbus::Error{sdbus::Error::Name{"org.freedesktop.portal.Error.InvalidArgument"}, message};
     }
 
     sdbus::Error notSupportedError(const char* message) {
@@ -952,6 +969,13 @@ namespace xdpu {
       return session.streamsFailed();
     }
 
+    std::vector<Session::StreamResult> streamResults(const Session& session) const {
+      if (hooks.streamResults) {
+        return hooks.streamResults(session);
+      }
+      return session.streamResults();
+    }
+
     std::vector<ScreenCastPortal::EncodedStream> encodeStreams(const Session& session) const {
       if (hooks.encodeStreams) {
         return hooks.encodeStreams(session);
@@ -1170,6 +1194,126 @@ namespace xdpu {
       state->bridgeSession->connectEis(serial);
     }
 
+    struct NotifyTarget {
+      std::shared_ptr<Session> session;
+      std::shared_ptr<RdSessionState> state;
+    };
+
+    NotifyTarget requireNotifyTarget(const std::string& sessionPath, uint32_t requiredDevice) const {
+      if (!bridge.available()) {
+        throw failedError("Remote desktop compositor bridge is unavailable");
+      }
+      const auto session = sessions.findByPath(sessionPath, SessionOwnerKind::RemoteDesktop);
+      if (!session) {
+        throw failedError("Invalid remote desktop session");
+      }
+      const auto state = sessionState(*session);
+      if (!state || state->phase != Phase::Started || !state->bridgeSession) {
+        throw failedError("Remote desktop session is not accepting legacy notifications");
+      }
+      if ((state->approvedMask & requiredDevice) == 0) {
+        throw notAllowedError("Requested device type was not granted for this remote desktop session");
+      }
+      return NotifyTarget{.session = session, .state = state};
+    }
+
+    void notifyPointerMotion(const std::string& sessionPath, double dx, double dy) const {
+      const auto target = requireNotifyTarget(sessionPath, kDevicePointer);
+      if (!isValidWlFixed(dx) || !isValidWlFixed(dy)) {
+        throw invalidArgumentError("Invalid pointer motion delta");
+      }
+      target.state->bridgeSession->notifyMotion(dx, dy);
+    }
+
+    void notifyPointerMotionAbsolute(const std::string& sessionPath, uint32_t stream, double x, double y) const {
+      const auto target = requireNotifyTarget(sessionPath, kDevicePointer);
+      if (target.state->monitorSnapshot.empty() || !target.session->sourcesSelected()) {
+        throw failedError("Absolute pointer motion requires an active video stream");
+      }
+      if (stream == 0) {
+        throw invalidArgumentError("Invalid remote desktop stream node ID");
+      }
+      if (streamsFailed(*target.session)) {
+        throw failedError("Remote desktop video stream is not active");
+      }
+      const auto activeStreams = streamResults(*target.session);
+      if (activeStreams.size() != target.state->monitorSnapshot.size()) {
+        throw failedError("Remote desktop streams do not match monitor snapshot");
+      }
+
+      std::optional<uint32_t> monitorIndex;
+      for (size_t i = 0; i < activeStreams.size(); ++i) {
+        if (activeStreams[i].nodeId == stream) {
+          if (activeStreams[i].mappingId != target.state->monitorSnapshot[i].mappingId) {
+            throw failedError("Remote desktop stream does not match monitor snapshot");
+          }
+          monitorIndex = static_cast<uint32_t>(i);
+          break;
+        }
+      }
+      if (!monitorIndex) {
+        throw invalidArgumentError("Unknown remote desktop stream node ID");
+      }
+
+      const auto& monitor = target.state->monitorSnapshot[*monitorIndex];
+      if (!isValidWlFixed(x)
+          || !isValidWlFixed(y)
+          || monitor.width == 0
+          || monitor.height == 0
+          || x < 0.0
+          || y < 0.0
+          || x >= static_cast<double>(monitor.width)
+          || y >= static_cast<double>(monitor.height)) {
+        throw invalidArgumentError("Absolute pointer coordinates out of monitor bounds");
+      }
+
+      target.state->bridgeSession->notifyMotionAbsolute(*monitorIndex, x, y);
+    }
+
+    void notifyPointerButton(const std::string& sessionPath, int32_t button, uint32_t state) const {
+      const auto target = requireNotifyTarget(sessionPath, kDevicePointer);
+      if (button < 0 || state > 1) {
+        throw invalidArgumentError("Invalid pointer button or state");
+      }
+      target.state->bridgeSession->notifyButton(static_cast<uint32_t>(button), state);
+    }
+
+    void notifyPointerAxis(const std::string& sessionPath, const PortalResults& options, double dx, double dy) const {
+      const auto target = requireNotifyTarget(sessionPath, kDevicePointer);
+      if (!isValidWlFixed(dx) || !isValidWlFixed(dy)) {
+        throw invalidArgumentError("Invalid pointer axis delta");
+      }
+      std::optional<bool> finishOpt;
+      if (!strictOptionValue(options, "finish", finishOpt)) {
+        throw invalidArgumentError("Invalid finish option type");
+      }
+      target.state->bridgeSession->notifyAxis(dx, dy, finishOpt.value_or(false));
+    }
+
+    void notifyPointerAxisDiscrete(const std::string& sessionPath, uint32_t axis, int32_t steps) const {
+      const auto target = requireNotifyTarget(sessionPath, kDevicePointer);
+      if ((axis != kAxisVertical && axis != kAxisHorizontal) || steps == std::numeric_limits<int32_t>::min()) {
+        throw invalidArgumentError("Invalid discrete pointer axis or steps");
+      }
+      target.state->bridgeSession->notifyAxisDiscrete(axis, steps);
+    }
+
+    void notifyKeyboardKeycode(const std::string& sessionPath, int32_t keycode, uint32_t state) const {
+      const auto target = requireNotifyTarget(sessionPath, kDeviceKeyboard);
+      if (keycode < 0 || state > 1) {
+        throw invalidArgumentError("Invalid keyboard keycode or state");
+      }
+      target.state->bridgeSession->notifyKeycode(static_cast<uint32_t>(keycode), state);
+    }
+
+    void notifyKeyboardKeysym(const std::string& sessionPath, int32_t keysym, uint32_t state) const {
+      const auto target = requireNotifyTarget(sessionPath, kDeviceKeyboard);
+      if (keysym <= 0 || state > 1) {
+        throw invalidArgumentError("Invalid keyboard keysym or state");
+      }
+      target.state->bridgeSession->notifyKeysym(static_cast<uint32_t>(keysym), state);
+    }
+
     void registerVTable() {
       object
           .addVTable(
@@ -1213,12 +1357,9 @@ namespace xdpu {
                                      const sdbus::ObjectPath& sessionHandle, const PortalResults& options, double dx,
                                      double dy
                                  ) {
-                    (void)sessionHandle;
                     (void)options;
-                    (void)dx;
-                    (void)dy;
                     sessions.frontend().require("remote desktop");
-                    throw notSupportedError("RemoteDesktop NotifyPointerMotion is not yet supported");
+                    notifyPointerMotion(std::string(sessionHandle), dx, dy);
                   })
                   .withInputParamNames("session_handle", "options", "dx", "dy"),
               sdbus::registerMethod("NotifyPointerMotionAbsolute")
@@ -1226,13 +1367,9 @@ namespace xdpu {
                                      const sdbus::ObjectPath& sessionHandle, const PortalResults& options,
                                      uint32_t stream, double x, double y
                                  ) {
-                    (void)sessionHandle;
                     (void)options;
-                    (void)stream;
-                    (void)x;
-                    (void)y;
                     sessions.frontend().require("remote desktop");
-                    throw notSupportedError("RemoteDesktop NotifyPointerMotionAbsolute is not yet supported");
+                    notifyPointerMotionAbsolute(std::string(sessionHandle), stream, x, y);
                   })
                   .withInputParamNames("session_handle", "options", "stream", "x", "y"),
               sdbus::registerMethod("NotifyPointerButton")
@@ -1240,12 +1377,9 @@ namespace xdpu {
                                      const sdbus::ObjectPath& sessionHandle, const PortalResults& options,
                                      int32_t button, uint32_t state
                                  ) {
-                    (void)sessionHandle;
                     (void)options;
-                    (void)button;
-                    (void)state;
                     sessions.frontend().require("remote desktop");
-                    throw notSupportedError("RemoteDesktop NotifyPointerButton is not yet supported");
+                    notifyPointerButton(std::string(sessionHandle), button, state);
                   })
                   .withInputParamNames("session_handle", "options", "button", "state"),
               sdbus::registerMethod("NotifyPointerAxis")
@@ -1253,12 +1387,8 @@ namespace xdpu {
                                      const sdbus::ObjectPath& sessionHandle, const PortalResults& options, double dx,
                                      double dy
                                  ) {
-                    (void)sessionHandle;
-                    (void)options;
-                    (void)dx;
-                    (void)dy;
                     sessions.frontend().require("remote desktop");
-                    throw notSupportedError("RemoteDesktop NotifyPointerAxis is not yet supported");
+                    notifyPointerAxis(std::string(sessionHandle), options, dx, dy);
                   })
                   .withInputParamNames("session_handle", "options", "dx", "dy"),
               sdbus::registerMethod("NotifyPointerAxisDiscrete")
@@ -1266,12 +1396,9 @@ namespace xdpu {
                                      const sdbus::ObjectPath& sessionHandle, const PortalResults& options,
                                      uint32_t axis, int32_t steps
                                  ) {
-                    (void)sessionHandle;
                     (void)options;
-                    (void)axis;
-                    (void)steps;
                     sessions.frontend().require("remote desktop");
-                    throw notSupportedError("RemoteDesktop NotifyPointerAxisDiscrete is not yet supported");
+                    notifyPointerAxisDiscrete(std::string(sessionHandle), axis, steps);
                   })
                   .withInputParamNames("session_handle", "options", "axis", "steps"),
               sdbus::registerMethod("NotifyKeyboardKeycode")
@@ -1279,12 +1406,9 @@ namespace xdpu {
                                      const sdbus::ObjectPath& sessionHandle, const PortalResults& options,
                                      int32_t keycode, uint32_t state
                                  ) {
-                    (void)sessionHandle;
                     (void)options;
-                    (void)keycode;
-                    (void)state;
                     sessions.frontend().require("remote desktop");
-                    throw notSupportedError("RemoteDesktop NotifyKeyboardKeycode is not yet supported");
+                    notifyKeyboardKeycode(std::string(sessionHandle), keycode, state);
                   })
                   .withInputParamNames("session_handle", "options", "keycode", "state"),
               sdbus::registerMethod("NotifyKeyboardKeysym")
@@ -1292,12 +1416,9 @@ namespace xdpu {
                                      const sdbus::ObjectPath& sessionHandle, const PortalResults& options,
                                      int32_t keysym, uint32_t state
                                  ) {
-                    (void)sessionHandle;
                     (void)options;
-                    (void)keysym;
-                    (void)state;
                     sessions.frontend().require("remote desktop");
-                    throw notSupportedError("RemoteDesktop NotifyKeyboardKeysym is not yet supported");
+                    notifyKeyboardKeysym(std::string(sessionHandle), keysym, state);
                   })
                   .withInputParamNames("session_handle", "options", "keysym", "state"),
               sdbus::registerMethod("NotifyTouchDown")

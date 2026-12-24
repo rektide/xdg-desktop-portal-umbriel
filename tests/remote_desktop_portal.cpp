@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -234,6 +236,65 @@ namespace {
     uint32_t lastConnectSerial = 0;
     int connectCount = 0;
 
+    struct MotionEvent {
+      double dx = 0.0;
+      double dy = 0.0;
+    };
+    struct MotionAbsEvent {
+      uint32_t monitorIndex = 0;
+      double x = 0.0;
+      double y = 0.0;
+    };
+    struct ButtonEvent {
+      uint32_t code = 0;
+      uint32_t state = 0;
+    };
+    struct AxisEvent {
+      double dx = 0.0;
+      double dy = 0.0;
+      bool finish = false;
+    };
+    struct AxisDiscreteEvent {
+      uint32_t axis = 0;
+      int32_t steps = 0;
+    };
+    struct KeycodeEvent {
+      uint32_t code = 0;
+      uint32_t state = 0;
+    };
+    struct KeysymEvent {
+      uint32_t symbol = 0;
+      uint32_t state = 0;
+    };
+
+    std::vector<MotionEvent> motions;
+    std::vector<MotionAbsEvent> absMotions;
+    std::vector<ButtonEvent> buttons;
+    std::vector<AxisEvent> axes;
+    std::vector<AxisDiscreteEvent> discreteAxes;
+    std::vector<KeycodeEvent> keycodes;
+    std::vector<KeysymEvent> keysyms;
+
+    size_t totalNotifyCount() const {
+      return motions.size()
+          + absMotions.size()
+          + buttons.size()
+          + axes.size()
+          + discreteAxes.size()
+          + keycodes.size()
+          + keysyms.size();
+    }
+
+    void clearNotifies() {
+      motions.clear();
+      absMotions.clear();
+      buttons.clear();
+      axes.clear();
+      discreteAxes.clear();
+      keycodes.clear();
+      keysyms.clear();
+    }
+
     void setEvents(xdpu::RemoteDesktopSessionEvents ev) override { events = std::move(ev); }
 
     void setPersistence(uint32_t mode, std::string_view credential, std::string_view instance) override {
@@ -262,13 +323,21 @@ namespace {
       ++connectCount;
     }
 
-    void notifyMotion(double, double) override {}
-    void notifyMotionAbsolute(uint32_t, double, double) override {}
-    void notifyButton(uint32_t, uint32_t) override {}
-    void notifyAxis(double, double, bool) override {}
-    void notifyAxisDiscrete(uint32_t, int32_t) override {}
-    void notifyKeycode(uint32_t, uint32_t) override {}
-    void notifyKeysym(uint32_t, uint32_t) override {}
+    void notifyMotion(double dx, double dy) override { motions.push_back({.dx = dx, .dy = dy}); }
+    void notifyMotionAbsolute(uint32_t monitorIndex, double x, double y) override {
+      absMotions.push_back({.monitorIndex = monitorIndex, .x = x, .y = y});
+    }
+    void notifyButton(uint32_t code, uint32_t state) override { buttons.push_back({.code = code, .state = state}); }
+    void notifyAxis(double dx, double dy, bool finish) override {
+      axes.push_back({.dx = dx, .dy = dy, .finish = finish});
+    }
+    void notifyAxisDiscrete(uint32_t axis, int32_t steps) override {
+      discreteAxes.push_back({.axis = axis, .steps = steps});
+    }
+    void notifyKeycode(uint32_t code, uint32_t state) override { keycodes.push_back({.code = code, .state = state}); }
+    void notifyKeysym(uint32_t symbol, uint32_t state) override {
+      keysyms.push_back({.symbol = symbol, .state = state});
+    }
 
     void destroy() override {
       destroyed = true;
@@ -360,6 +429,7 @@ namespace {
     std::optional<PendingChooser> pendingChooser;
     std::optional<PendingVideo> pendingVideo;
     std::map<std::string, std::vector<EncodedStream>> mockStreams;
+    std::map<std::string, std::vector<xdpu::Session::StreamResult>> mockStreamResults;
     std::set<std::string> failedStreamSessions;
     uint32_t nextNodeId = 70;
     uint32_t nextHandle = 0;
@@ -394,6 +464,7 @@ namespace {
         ++videoStarts;
         const std::string path = session->path();
         session->addCloseHook([this, path](bool) {
+          mockStreamResults.erase(path);
           if (mockStreams.erase(path) > 0) {
             ++videoClears;
           }
@@ -401,6 +472,7 @@ namespace {
         auto cancel = std::make_shared<FakeCancellable>();
         cancel->onCancel = [this, path] {
           pendingVideo.reset();
+          mockStreamResults.erase(path);
           if (mockStreams.erase(path) > 0) {
             ++videoClears;
           }
@@ -419,6 +491,10 @@ namespace {
       };
       hooks.streamsFailed = [this](const xdpu::Session& session) {
         return session.closed() || failedStreamSessions.contains(session.path());
+      };
+      hooks.streamResults = [this](const xdpu::Session& session) {
+        const auto it = mockStreamResults.find(session.path());
+        return it == mockStreamResults.end() ? std::vector<xdpu::Session::StreamResult>{} : it->second;
       };
       hooks.encodeStreams = [this](const xdpu::Session& session) {
         const auto it = mockStreams.find(session.path());
@@ -444,15 +520,29 @@ namespace {
       auto pv = std::move(*pendingVideo);
       pendingVideo.reset();
       std::vector<EncodedStream> encoded;
+      std::vector<xdpu::Session::StreamResult> results;
       for (const auto& sel : pv.selections) {
+        const uint32_t nodeId = ++nextNodeId;
         Dict props;
         props.emplace("size", sdbus::Variant{sdbus::Struct<int32_t, int32_t>{sel.width, sel.height}});
         props.emplace("source_type", sdbus::Variant{uint32_t{1}});
         props.emplace("position", sdbus::Variant{sdbus::Struct<int32_t, int32_t>{sel.x, sel.y}});
         props.emplace("mapping_id", sdbus::Variant{sel.output});
-        encoded.emplace_back(++nextNodeId, std::move(props));
+        encoded.emplace_back(nodeId, std::move(props));
+        results.push_back(
+            xdpu::Session::StreamResult{
+                .nodeId = nodeId,
+                .sourceType = 1U,
+                .x = sel.x,
+                .y = sel.y,
+                .width = sel.width,
+                .height = sel.height,
+                .mappingId = sel.output,
+            }
+        );
       }
       mockStreams[pv.session->path()] = std::move(encoded);
+      mockStreamResults[pv.session->path()] = std::move(results);
       pv.callback(xdpu::StreamPrepareStatus::Ready);
     }
 
@@ -461,6 +551,7 @@ namespace {
       auto pv = std::move(*pendingVideo);
       pendingVideo.reset();
       mockStreams.erase(pv.session->path());
+      mockStreamResults.erase(pv.session->path());
       pv.callback(xdpu::StreamPrepareStatus::Failed);
     }
 
@@ -645,29 +736,29 @@ namespace {
       );
     }
 
-    // All 10 Notify* methods reject non-frontend with NotAllowed and frontend with NotSupported (P2).
-    const auto checkNotify = [&](const char* method, auto&&... args) {
+    // All 10 Notify* methods reject non-frontend with NotAllowed; on a missing session the 7
+    // keyboard/pointer Notify* methods fail with Failed while the 3 NotifyTouch* fail with NotSupported.
+    const auto checkNotify = [&](const char* method, const char* expectedFrontendErr, auto&&... args) {
       require(
           fx.callVoid(*fx.otherProxy, kRemoteDesktop, method, sPath, Dict{}, args...)->error
               == "org.freedesktop.portal.Error.NotAllowed",
           "non-frontend Notify* must fail with NotAllowed"
       );
       require(
-          fx.callVoid(*fx.proxy, kRemoteDesktop, method, sPath, Dict{}, args...)->error
-              == "org.freedesktop.portal.Error.NotSupported",
-          "frontend Notify* must fail with NotSupported in P2"
+          fx.callVoid(*fx.proxy, kRemoteDesktop, method, sPath, Dict{}, args...)->error == expectedFrontendErr,
+          "frontend Notify* returned unexpected error"
       );
     };
-    checkNotify("NotifyPointerMotion", 1.0, 2.0);
-    checkNotify("NotifyPointerMotionAbsolute", uint32_t{1}, 10.0, 20.0);
-    checkNotify("NotifyPointerButton", int32_t{272}, uint32_t{1});
-    checkNotify("NotifyPointerAxis", 0.0, 1.5);
-    checkNotify("NotifyPointerAxisDiscrete", uint32_t{0}, int32_t{1});
-    checkNotify("NotifyKeyboardKeycode", int32_t{30}, uint32_t{1});
-    checkNotify("NotifyKeyboardKeysym", int32_t{0x61}, uint32_t{1});
-    checkNotify("NotifyTouchDown", uint32_t{1}, uint32_t{0}, 1.0, 2.0);
-    checkNotify("NotifyTouchMotion", uint32_t{1}, uint32_t{0}, 1.0, 2.0);
-    checkNotify("NotifyTouchUp", uint32_t{0});
+    checkNotify("NotifyPointerMotion", "org.freedesktop.portal.Error.Failed", 1.0, 2.0);
+    checkNotify("NotifyPointerMotionAbsolute", "org.freedesktop.portal.Error.Failed", uint32_t{1}, 10.0, 20.0);
+    checkNotify("NotifyPointerButton", "org.freedesktop.portal.Error.Failed", int32_t{272}, uint32_t{1});
+    checkNotify("NotifyPointerAxis", "org.freedesktop.portal.Error.Failed", 0.0, 1.5);
+    checkNotify("NotifyPointerAxisDiscrete", "org.freedesktop.portal.Error.Failed", uint32_t{0}, int32_t{1});
+    checkNotify("NotifyKeyboardKeycode", "org.freedesktop.portal.Error.Failed", int32_t{30}, uint32_t{1});
+    checkNotify("NotifyKeyboardKeysym", "org.freedesktop.portal.Error.Failed", int32_t{0x61}, uint32_t{1});
+    checkNotify("NotifyTouchDown", "org.freedesktop.portal.Error.NotSupported", uint32_t{1}, uint32_t{0}, 1.0, 2.0);
+    checkNotify("NotifyTouchMotion", "org.freedesktop.portal.Error.NotSupported", uint32_t{1}, uint32_t{0}, 1.0, 2.0);
+    checkNotify("NotifyTouchUp", "org.freedesktop.portal.Error.NotSupported", uint32_t{0});
   }
 
   void testCreateCollisionOwnershipAndSelectionValidation() {
@@ -1646,6 +1737,628 @@ namespace {
     }
   }
 
+  void testNotifyForwardingValidationAndHandoff() {
+    PortalFixture fx;
+    auto* dp1Ptr = reinterpret_cast<wl_output*>(uintptr_t{0x3001});
+    auto* hdmiPtr = reinterpret_cast<wl_output*>(uintptr_t{0x3002});
+    fx.bridge.outputs["DP-1"] = xdpu::ResolvedOutput{
+        .output = dp1Ptr,
+        .generation = 20,
+        .name = "DP-1",
+        .x = -1280,
+        .y = 0,
+        .width = 1280,
+        .height = 720,
+        .logicalSettled = true,
+    };
+    fx.bridge.outputs["HDMI-A-1"] = xdpu::ResolvedOutput{
+        .output = hdmiPtr,
+        .generation = 21,
+        .name = "HDMI-A-1",
+        .x = 0,
+        .y = 0,
+        .width = 1920,
+        .height = 1080,
+        .logicalSettled = true,
+    };
+
+    const auto startCombined = [&](const std::string& path, const std::string& appId, uint32_t deviceMask,
+                                   const std::vector<std::string>& monitors) {
+      require(
+          fx.call(
+                *fx.proxy, kRemoteDesktop, "CreateSession", sdbus::ObjectPath{fx.handle()}, sdbus::ObjectPath{path},
+                appId, Dict{}
+          )
+                  ->status
+              == 0,
+          "CreateSession should succeed"
+      );
+      require(
+          fx.call(
+                *fx.proxy, kRemoteDesktop, "SelectDevices", sdbus::ObjectPath{fx.handle()}, sdbus::ObjectPath{path},
+                appId, Dict{{"types", sdbus::Variant{deviceMask}}}
+          )->status
+              == 0,
+          "SelectDevices should succeed"
+      );
+      require(
+          fx.call(
+                *fx.proxy, kScreenCast, "SelectSources", sdbus::ObjectPath{fx.handle()}, sdbus::ObjectPath{path}, appId,
+                Dict{{"multiple", sdbus::Variant{monitors.size() > 1}}}
+          )->status
+              == 0,
+          "SelectSources should succeed"
+      );
+
+      // Phase::Configuring must reject Notify*.
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerMotion", sdbus::ObjectPath{path}, Dict{}, 1.0, 2.0)
+                  ->error
+              == "org.freedesktop.portal.Error.Failed",
+          "Notify during Configuring must fail"
+      );
+
+      const size_t prevSessions = fx.bridge.sessions.size();
+      auto startReply = fx.callAsync(
+          *fx.proxy, kRemoteDesktop, "Start", sdbus::ObjectPath{fx.handle()}, sdbus::ObjectPath{path}, appId,
+          std::string{}, Dict{}
+      );
+      fx.until([&] { return fx.pendingChooser.has_value(); });
+
+      // Phase::Starting must reject Notify*.
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerMotion", sdbus::ObjectPath{path}, Dict{}, 1.0, 2.0)
+                  ->error
+              == "org.freedesktop.portal.Error.Failed",
+          "Notify during Starting must fail"
+      );
+
+      std::vector<xdpu::Session::Selection> selections;
+      selections.reserve(monitors.size());
+      for (const auto& name : monitors) {
+        selections.push_back(makeMonitorSelection(name));
+      }
+      auto cb = std::move(fx.pendingChooser->callback);
+      fx.pendingChooser.reset();
+      cb({xdpu::ChooserStatus::Selected, std::move(selections), false});
+
+      fx.until([&] {
+        return fx.bridge.sessions.size() == prevSessions + 1 && fx.bridge.latestSession()->prepareCount == 1;
+      });
+      auto bs = fx.bridge.latestSession();
+      bs->events.onPrepared(bs->lastPrepareSerial, 0U, deviceMask);
+      fx.until([&] { return fx.pendingVideo.has_value(); });
+      fx.completeVideoReady();
+      fx.until([&] { return bs->commitCount == 1; });
+      bs->events.onStarted(bs->lastCommitSerial, 0U, deviceMask);
+      fx.until([&] { return startReply->done; });
+      require(startReply->status == 0, "combined Start should succeed");
+
+      std::vector<uint32_t> nodeIds;
+      const auto streams = startReply->results.at("streams").get<std::vector<EncodedStream>>();
+      nodeIds.reserve(streams.size());
+      for (const auto& stream : streams) {
+        nodeIds.push_back(std::get<0>(stream));
+      }
+      return std::pair{bs, nodeIds};
+    };
+
+    const auto startInputOnly = [&](const std::string& path, const std::string& appId, uint32_t deviceMask) {
+      require(
+          fx.call(
+                *fx.proxy, kRemoteDesktop, "CreateSession", sdbus::ObjectPath{fx.handle()}, sdbus::ObjectPath{path},
+                appId, Dict{}
+          )
+                  ->status
+              == 0,
+          "input-only CreateSession should succeed"
+      );
+      require(
+          fx.call(
+                *fx.proxy, kRemoteDesktop, "SelectDevices", sdbus::ObjectPath{fx.handle()}, sdbus::ObjectPath{path},
+                appId, Dict{{"types", sdbus::Variant{deviceMask}}}
+          )->status
+              == 0,
+          "input-only SelectDevices should succeed"
+      );
+      const size_t prevSessions = fx.bridge.sessions.size();
+      auto startReply = fx.callAsync(
+          *fx.proxy, kRemoteDesktop, "Start", sdbus::ObjectPath{fx.handle()}, sdbus::ObjectPath{path}, appId,
+          std::string{}, Dict{}
+      );
+      fx.until([&] {
+        return fx.bridge.sessions.size() == prevSessions + 1 && fx.bridge.latestSession()->prepareCount == 1;
+      });
+      auto bs = fx.bridge.latestSession();
+      bs->events.onPrepared(bs->lastPrepareSerial, 0U, deviceMask);
+      fx.until([&] { return bs->commitCount == 1; });
+      bs->events.onStarted(bs->lastCommitSerial, 0U, deviceMask);
+      fx.until([&] { return startReply->done; });
+      require(startReply->status == 0, "input-only Start should succeed");
+      return bs;
+    };
+
+    // 1. Multi-monitor combined session: all 7 Notify* methods forward exact values.
+    const std::string pA = "/org/freedesktop/portal/desktop/session/1_1/notify_a";
+    auto [bsA, streamsA] = startCombined(pA, "app.notifyA", 3U, {"DP-1", "HDMI-A-1"});
+    require(streamsA.size() == 2, "expected 2 stream node IDs");
+    const uint32_t dp1Node = streamsA[0];
+    const uint32_t hdmiNode = streamsA[1];
+    const sdbus::ObjectPath pathA{pA};
+
+    // Start a second combined session to test foreign stream node ID rejection.
+    const std::string pB = "/org/freedesktop/portal/desktop/session/1_1/notify_b";
+    auto [bsB, streamsB] = startCombined(pB, "app.notifyB", 3U, {"DP-1"});
+    require(streamsB.size() == 1 && streamsB[0] != dp1Node && streamsB[0] != hdmiNode, "foreign stream must differ");
+    const uint32_t foreignNode = streamsB[0];
+
+    // Forward all 7 Notify* methods on pA.
+    require(
+        fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerMotion", pathA, Dict{}, -12.5, 42.25)->error.empty(),
+        "NotifyPointerMotion should succeed"
+    );
+    require(
+        fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerMotion", pathA, Dict{}, 0.0, 0.0)->error.empty(),
+        "NotifyPointerMotion zero should succeed"
+    );
+
+    require(
+        fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerMotionAbsolute", pathA, Dict{}, dp1Node, 0.0, 0.0)
+            ->error.empty(),
+        "NotifyPointerMotionAbsolute origin on monitor 0 should succeed"
+    );
+    require(
+        fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerMotionAbsolute", pathA, Dict{}, dp1Node, 640.5, 360.25)
+            ->error.empty(),
+        "NotifyPointerMotionAbsolute center on monitor 0 should succeed"
+    );
+    require(
+        fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerMotionAbsolute", pathA, Dict{}, hdmiNode, 1500.0, 900.0)
+            ->error.empty(),
+        "NotifyPointerMotionAbsolute on monitor 1 should succeed"
+    );
+
+    require(
+        fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerButton", pathA, Dict{}, int32_t{272}, uint32_t{1})
+            ->error.empty(),
+        "NotifyPointerButton press should succeed"
+    );
+    require(
+        fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerButton", pathA, Dict{}, int32_t{272}, uint32_t{0})
+            ->error.empty(),
+        "NotifyPointerButton release should succeed"
+    );
+    require(
+        fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerButton", pathA, Dict{}, int32_t{0}, uint32_t{1})
+            ->error.empty(),
+        "NotifyPointerButton code 0 should succeed"
+    );
+
+    require(
+        fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerAxis", pathA, Dict{}, 1.5, -2.25)->error.empty(),
+        "NotifyPointerAxis default finish should succeed"
+    );
+    require(
+        fx.callVoid(
+              *fx.proxy, kRemoteDesktop, "NotifyPointerAxis", pathA, Dict{{"finish", sdbus::Variant{false}}}, 0.25, 0.5
+        )
+            ->error.empty(),
+        "NotifyPointerAxis finish=false should succeed"
+    );
+    require(
+        fx.callVoid(
+              *fx.proxy, kRemoteDesktop, "NotifyPointerAxis", pathA, Dict{{"finish", sdbus::Variant{true}}}, 0.0, 0.0
+        )
+            ->error.empty(),
+        "NotifyPointerAxis finish=true should succeed"
+    );
+
+    require(
+        fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerAxisDiscrete", pathA, Dict{}, uint32_t{0}, int32_t{-3})
+            ->error.empty(),
+        "NotifyPointerAxisDiscrete vertical should succeed"
+    );
+    require(
+        fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerAxisDiscrete", pathA, Dict{}, uint32_t{1}, int32_t{2})
+            ->error.empty(),
+        "NotifyPointerAxisDiscrete horizontal should succeed"
+    );
+    require(
+        fx.callVoid(
+              *fx.proxy, kRemoteDesktop, "NotifyPointerAxisDiscrete", pathA, Dict{}, uint32_t{0},
+              std::numeric_limits<int32_t>::min() + 1
+        )
+            ->error.empty(),
+        "NotifyPointerAxisDiscrete INT32_MIN+1 should succeed"
+    );
+
+    require(
+        fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyKeyboardKeycode", pathA, Dict{}, int32_t{30}, uint32_t{1})
+            ->error.empty(),
+        "NotifyKeyboardKeycode press should succeed"
+    );
+    require(
+        fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyKeyboardKeycode", pathA, Dict{}, int32_t{30}, uint32_t{0})
+            ->error.empty(),
+        "NotifyKeyboardKeycode release should succeed"
+    );
+    require(
+        fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyKeyboardKeycode", pathA, Dict{}, int32_t{0}, uint32_t{1})
+            ->error.empty(),
+        "NotifyKeyboardKeycode 0 should succeed"
+    );
+
+    require(
+        fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyKeyboardKeysym", pathA, Dict{}, int32_t{0x0061}, uint32_t{1})
+            ->error.empty(),
+        "NotifyKeyboardKeysym press should succeed"
+    );
+    require(
+        fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyKeyboardKeysym", pathA, Dict{}, int32_t{0x0061}, uint32_t{0})
+            ->error.empty(),
+        "NotifyKeyboardKeysym release should succeed"
+    );
+
+    require(
+        bsA->motions.size() == 2 && bsA->motions[0].dx == -12.5 && bsA->motions[0].dy == 42.25,
+        "forwarded relative motion mismatch"
+    );
+    require(
+        bsA->absMotions.size() == 3
+            && bsA->absMotions[0].monitorIndex == 0U
+            && bsA->absMotions[0].x == 0.0
+            && bsA->absMotions[0].y == 0.0
+            && bsA->absMotions[1].monitorIndex == 0U
+            && bsA->absMotions[1].x == 640.5
+            && bsA->absMotions[1].y == 360.25
+            && bsA->absMotions[2].monitorIndex == 1U
+            && bsA->absMotions[2].x == 1500.0
+            && bsA->absMotions[2].y == 900.0,
+        "forwarded absolute motion monitorIndex/coords mismatch"
+    );
+    require(
+        bsA->buttons.size() == 3
+            && bsA->buttons[0].code == 272U
+            && bsA->buttons[0].state == 1U
+            && bsA->buttons[1].code == 272U
+            && bsA->buttons[1].state == 0U
+            && bsA->buttons[2].code == 0U
+            && bsA->buttons[2].state == 1U,
+        "forwarded button mismatch"
+    );
+    require(
+        bsA->axes.size() == 3
+            && bsA->axes[0].dx == 1.5
+            && bsA->axes[0].dy == -2.25
+            && !bsA->axes[0].finish
+            && !bsA->axes[1].finish
+            && bsA->axes[2].finish,
+        "forwarded axis mismatch"
+    );
+    require(
+        bsA->discreteAxes.size() == 3
+            && bsA->discreteAxes[0].axis == 0U
+            && bsA->discreteAxes[0].steps == -3
+            && bsA->discreteAxes[1].axis == 1U
+            && bsA->discreteAxes[1].steps == 2
+            && bsA->discreteAxes[2].steps == std::numeric_limits<int32_t>::min() + 1,
+        "forwarded discrete axis mismatch"
+    );
+    require(
+        bsA->keycodes.size() == 3
+            && bsA->keycodes[0].code == 30U
+            && bsA->keycodes[0].state == 1U
+            && bsA->keycodes[1].code == 30U
+            && bsA->keycodes[1].state == 0U
+            && bsA->keycodes[2].code == 0U,
+        "forwarded keycode mismatch (must not add XKB +8)"
+    );
+    require(
+        bsA->keysyms.size() == 2
+            && bsA->keysyms[0].symbol == 0x0061U
+            && bsA->keysyms[0].state == 1U
+            && bsA->keysyms[1].symbol == 0x0061U
+            && bsA->keysyms[1].state == 0U,
+        "forwarded keysym mismatch"
+    );
+    require(bsB->totalNotifyCount() == 0, "unrelated session B must receive no events from A");
+
+    // Touch remains rejected even on a Started combined session with valid stream.
+    require(
+        fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyTouchDown", pathA, Dict{}, dp1Node, uint32_t{0}, 10.0, 20.0)
+                ->error
+            == "org.freedesktop.portal.Error.NotSupported",
+        "NotifyTouchDown must be rejected on Started session"
+    );
+    require(
+        fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyTouchMotion", pathA, Dict{}, dp1Node, uint32_t{0}, 10.0, 20.0)
+                ->error
+            == "org.freedesktop.portal.Error.NotSupported",
+        "NotifyTouchMotion must be rejected on Started session"
+    );
+    require(
+        fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyTouchUp", pathA, Dict{}, uint32_t{0})->error
+            == "org.freedesktop.portal.Error.NotSupported",
+        "NotifyTouchUp must be rejected on Started session"
+    );
+
+    // 2. Strict validation failures must reject without forwarding or closing session A.
+    bsA->clearNotifies();
+    const double nanVal = std::numeric_limits<double>::quiet_NaN();
+    const double infVal = std::numeric_limits<double>::infinity();
+    const int32_t i32Min = std::numeric_limits<int32_t>::min();
+
+    const auto expectInvalid = [&](const char* method, const Dict& opts, const char* why, auto&&... args) {
+      const auto r = fx.callVoid(*fx.proxy, kRemoteDesktop, method, pathA, opts, args...);
+      require(r->error == "org.freedesktop.portal.Error.InvalidArgument", why);
+    };
+
+    // Motion bounds
+    expectInvalid("NotifyPointerMotion", Dict{}, "NaN dx must fail", nanVal, 0.0);
+    expectInvalid("NotifyPointerMotion", Dict{}, "NaN dy must fail", 0.0, nanVal);
+    expectInvalid("NotifyPointerMotion", Dict{}, "+Inf dx must fail", infVal, 0.0);
+    expectInvalid("NotifyPointerMotion", Dict{}, "-Inf dy must fail", 0.0, -infVal);
+    expectInvalid("NotifyPointerMotion", Dict{}, "wl_fixed overflow +dx must fail", 8000001.0, 0.0);
+    expectInvalid("NotifyPointerMotion", Dict{}, "wl_fixed overflow -dy must fail", 0.0, -8000001.0);
+
+    // MotionAbsolute stream & bounds
+    expectInvalid("NotifyPointerMotionAbsolute", Dict{}, "stream 0 must fail", uint32_t{0}, 10.0, 10.0);
+    expectInvalid("NotifyPointerMotionAbsolute", Dict{}, "unknown stream must fail", uint32_t{99999}, 10.0, 10.0);
+    expectInvalid("NotifyPointerMotionAbsolute", Dict{}, "foreign session stream must fail", foreignNode, 10.0, 10.0);
+    expectInvalid("NotifyPointerMotionAbsolute", Dict{}, "NaN abs x must fail", dp1Node, nanVal, 10.0);
+    expectInvalid("NotifyPointerMotionAbsolute", Dict{}, "Inf abs y must fail", dp1Node, 10.0, infVal);
+    expectInvalid("NotifyPointerMotionAbsolute", Dict{}, "huge abs x must fail", dp1Node, 8000001.0, 10.0);
+    expectInvalid("NotifyPointerMotionAbsolute", Dict{}, "negative abs x must fail", dp1Node, -0.001, 10.0);
+    expectInvalid("NotifyPointerMotionAbsolute", Dict{}, "negative abs y must fail", dp1Node, 10.0, -1.0);
+    expectInvalid("NotifyPointerMotionAbsolute", Dict{}, "x == width must fail (half-open)", dp1Node, 1280.0, 10.0);
+    expectInvalid("NotifyPointerMotionAbsolute", Dict{}, "y == height must fail (half-open)", dp1Node, 10.0, 720.0);
+    expectInvalid("NotifyPointerMotionAbsolute", Dict{}, "HDMI coord on DP-1 must fail", dp1Node, 1500.0, 10.0);
+    expectInvalid("NotifyPointerMotionAbsolute", Dict{}, "x == width on HDMI must fail", hdmiNode, 1920.0, 10.0);
+    expectInvalid("NotifyPointerMotionAbsolute", Dict{}, "y == height on HDMI must fail", hdmiNode, 10.0, 1080.0);
+
+    // Button bounds
+    expectInvalid("NotifyPointerButton", Dict{}, "negative button must fail", int32_t{-1}, uint32_t{1});
+    expectInvalid("NotifyPointerButton", Dict{}, "INT32_MIN button must fail", i32Min, uint32_t{0});
+    expectInvalid("NotifyPointerButton", Dict{}, "button state=2 must fail", int32_t{272}, uint32_t{2});
+
+    // Axis bounds & finish type
+    expectInvalid("NotifyPointerAxis", Dict{}, "NaN axis dx must fail", nanVal, 0.0);
+    expectInvalid("NotifyPointerAxis", Dict{}, "Inf axis dy must fail", 0.0, infVal);
+    expectInvalid("NotifyPointerAxis", Dict{}, "overflow axis dx must fail", 8000001.0, 0.0);
+    expectInvalid(
+        "NotifyPointerAxis", Dict{{"finish", sdbus::Variant{uint32_t{1}}}}, "non-bool finish (uint) must fail", 0.0, 1.0
+    );
+    expectInvalid(
+        "NotifyPointerAxis", Dict{{"finish", sdbus::Variant{std::string{"true"}}}}, "non-bool finish (str) must fail",
+        0.0, 1.0
+    );
+
+    // AxisDiscrete bounds
+    expectInvalid("NotifyPointerAxisDiscrete", Dict{}, "axis=2 must fail", uint32_t{2}, int32_t{1});
+    expectInvalid("NotifyPointerAxisDiscrete", Dict{}, "axis=99 must fail", uint32_t{99}, int32_t{1});
+    expectInvalid("NotifyPointerAxisDiscrete", Dict{}, "steps=INT32_MIN must fail", uint32_t{0}, i32Min);
+
+    // Keycode bounds
+    expectInvalid("NotifyKeyboardKeycode", Dict{}, "negative keycode must fail", int32_t{-1}, uint32_t{1});
+    expectInvalid("NotifyKeyboardKeycode", Dict{}, "INT32_MIN keycode must fail", i32Min, uint32_t{0});
+    expectInvalid("NotifyKeyboardKeycode", Dict{}, "keycode state=2 must fail", int32_t{30}, uint32_t{2});
+
+    // Keysym bounds
+    expectInvalid("NotifyKeyboardKeysym", Dict{}, "keysym=0 (NoSymbol) must fail", int32_t{0}, uint32_t{1});
+    expectInvalid("NotifyKeyboardKeysym", Dict{}, "negative keysym must fail", int32_t{-1}, uint32_t{1});
+    expectInvalid("NotifyKeyboardKeysym", Dict{}, "INT32_MIN keysym must fail", i32Min, uint32_t{0});
+    expectInvalid("NotifyKeyboardKeysym", Dict{}, "keysym state=2 must fail", int32_t{0x61}, uint32_t{2});
+
+    require(bsA->totalNotifyCount() == 0, "invalid Notify* calls must forward nothing to bridge");
+    require(!bsA->destroyed, "invalid Notify* calls must not destroy healthy session");
+
+    // Still healthy: valid Notify still forwards.
+    require(
+        fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerMotion", pathA, Dict{}, 3.0, 4.0)->error.empty(),
+        "session A must remain usable after validation rejections"
+    );
+    require(bsA->motions.size() == 1, "valid Notify after rejections must forward");
+
+    // 3. Atomic handoff: ConnectToEIS -> Connecting immediately freezes all 7 Notify*, and EisIssued keeps them
+    // rejected.
+    bsA->clearNotifies();
+    auto connectReply = fx.connectEisAsync(*fx.proxy, pA, "app.notifyA");
+    fx.until([&] { return bsA->connectCount == 1; });
+
+    const auto expectAllSevenFailed = [&](const char* phaseLabel) {
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerMotion", pathA, Dict{}, 1.0, 1.0)->error
+              == "org.freedesktop.portal.Error.Failed",
+          phaseLabel
+      );
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerMotionAbsolute", pathA, Dict{}, dp1Node, 10.0, 10.0)
+                  ->error
+              == "org.freedesktop.portal.Error.Failed",
+          phaseLabel
+      );
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerButton", pathA, Dict{}, int32_t{272}, uint32_t{1})->error
+              == "org.freedesktop.portal.Error.Failed",
+          phaseLabel
+      );
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerAxis", pathA, Dict{}, 1.0, 0.0)->error
+              == "org.freedesktop.portal.Error.Failed",
+          phaseLabel
+      );
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerAxisDiscrete", pathA, Dict{}, uint32_t{0}, int32_t{1})
+                  ->error
+              == "org.freedesktop.portal.Error.Failed",
+          phaseLabel
+      );
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyKeyboardKeycode", pathA, Dict{}, int32_t{30}, uint32_t{1})
+                  ->error
+              == "org.freedesktop.portal.Error.Failed",
+          phaseLabel
+      );
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyKeyboardKeysym", pathA, Dict{}, int32_t{0x61}, uint32_t{1})
+                  ->error
+              == "org.freedesktop.portal.Error.Failed",
+          phaseLabel
+      );
+    };
+
+    // During Connecting (before eis_fd arrives):
+    expectAllSevenFailed("Notify* must fail atomically in Phase::Connecting");
+    require(bsA->totalNotifyCount() == 0, "no Notify* may forward during Connecting");
+
+    auto [peerFd, clientFd] = makeSocketPair();
+    bsA->events.onEisFd(bsA->lastConnectSerial, sdbus::UnixFd{clientFd, sdbus::adopt_fd});
+    fx.until([&] { return connectReply->done; });
+    require(connectReply->error.empty() && connectReply->fd.get() >= 0, "ConnectToEIS should succeed");
+    ::close(peerFd);
+    connectReply->fd.reset();
+
+    // After EisIssued:
+    expectAllSevenFailed("Notify* must fail in Phase::EisIssued");
+    require(bsA->totalNotifyCount() == 0, "no Notify* may forward after EisIssued");
+
+    // 4. Device-mask enforcement & input-only absolute rejection.
+    {
+      // Keyboard-only (mask 1)
+      const std::string pKbd = "/org/freedesktop/portal/desktop/session/1_1/notify_kbd";
+      const auto bsKbd = startInputOnly(pKbd, "app.kbd", 1U);
+      const sdbus::ObjectPath kbdPath{pKbd};
+
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyKeyboardKeycode", kbdPath, Dict{}, int32_t{30}, uint32_t{1})
+              ->error.empty(),
+          "keyboard-only must allow NotifyKeyboardKeycode"
+      );
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyKeyboardKeysym", kbdPath, Dict{}, int32_t{0x61}, uint32_t{1})
+              ->error.empty(),
+          "keyboard-only must allow NotifyKeyboardKeysym"
+      );
+      require(bsKbd->keycodes.size() == 1 && bsKbd->keysyms.size() == 1, "keyboard events must forward");
+
+      bsKbd->clearNotifies();
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerMotion", kbdPath, Dict{}, 1.0, 2.0)->error
+              == "org.freedesktop.portal.Error.NotAllowed",
+          "keyboard-only must reject NotifyPointerMotion"
+      );
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerMotionAbsolute", kbdPath, Dict{}, dp1Node, 10.0, 10.0)
+                  ->error
+              == "org.freedesktop.portal.Error.NotAllowed",
+          "keyboard-only must reject NotifyPointerMotionAbsolute"
+      );
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerButton", kbdPath, Dict{}, int32_t{272}, uint32_t{1})
+                  ->error
+              == "org.freedesktop.portal.Error.NotAllowed",
+          "keyboard-only must reject NotifyPointerButton"
+      );
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerAxis", kbdPath, Dict{}, 0.0, 1.0)->error
+              == "org.freedesktop.portal.Error.NotAllowed",
+          "keyboard-only must reject NotifyPointerAxis"
+      );
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerAxisDiscrete", kbdPath, Dict{}, uint32_t{0}, int32_t{1})
+                  ->error
+              == "org.freedesktop.portal.Error.NotAllowed",
+          "keyboard-only must reject NotifyPointerAxisDiscrete"
+      );
+      require(bsKbd->totalNotifyCount() == 0, "rejected pointer Notify* on keyboard-only must not forward");
+      fx.closeSession(pKbd);
+    }
+
+    {
+      // Pointer-only (mask 2, input-only)
+      const std::string pPtr = "/org/freedesktop/portal/desktop/session/1_1/notify_ptr";
+      const auto bsPtr = startInputOnly(pPtr, "app.ptr", 2U);
+      const sdbus::ObjectPath ptrPath{pPtr};
+
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerMotion", ptrPath, Dict{}, 5.0, -5.0)->error.empty(),
+          "pointer-only must allow NotifyPointerMotion"
+      );
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerButton", ptrPath, Dict{}, int32_t{273}, uint32_t{1})
+              ->error.empty(),
+          "pointer-only must allow NotifyPointerButton"
+      );
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerAxis", ptrPath, Dict{}, 0.0, 2.0)->error.empty(),
+          "pointer-only must allow NotifyPointerAxis"
+      );
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerAxisDiscrete", ptrPath, Dict{}, uint32_t{1}, int32_t{1})
+              ->error.empty(),
+          "pointer-only must allow NotifyPointerAxisDiscrete"
+      );
+      require(bsPtr->totalNotifyCount() == 4, "pointer events must forward");
+
+      bsPtr->clearNotifies();
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerMotionAbsolute", ptrPath, Dict{}, dp1Node, 10.0, 10.0)
+                  ->error
+              == "org.freedesktop.portal.Error.Failed",
+          "input-only pointer session must reject NotifyPointerMotionAbsolute"
+      );
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyKeyboardKeycode", ptrPath, Dict{}, int32_t{30}, uint32_t{1})
+                  ->error
+              == "org.freedesktop.portal.Error.NotAllowed",
+          "pointer-only must reject NotifyKeyboardKeycode"
+      );
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyKeyboardKeysym", ptrPath, Dict{}, int32_t{0x61}, uint32_t{1})
+                  ->error
+              == "org.freedesktop.portal.Error.NotAllowed",
+          "pointer-only must reject NotifyKeyboardKeysym"
+      );
+      require(bsPtr->totalNotifyCount() == 0, "rejected Notify* on pointer-only must not forward");
+
+      // Closed session must reject Notify*.
+      fx.closeSession(pPtr);
+      fx.pump();
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerMotion", ptrPath, Dict{}, 1.0, 1.0)->error
+              == "org.freedesktop.portal.Error.Failed",
+          "closed session must reject Notify*"
+      );
+    }
+
+    // 5. ScreenCast-owned session must reject Notify* without closing it.
+    {
+      const std::string pSc = "/org/freedesktop/portal/desktop/session/1_1/notify_sc";
+      require(
+          fx.call(
+                *fx.proxy, kScreenCast, "CreateSession", sdbus::ObjectPath{fx.handle()}, sdbus::ObjectPath{pSc},
+                std::string("app.sc"), Dict{}
+          )
+                  ->status
+              == 0,
+          "ScreenCast CreateSession should succeed"
+      );
+      const auto scSession = fx.sessions->find(pSc, "app.sc", xdpu::SessionOwnerKind::ScreenCast);
+      require(scSession != nullptr, "ScreenCast session must exist");
+      require(
+          fx.callVoid(*fx.proxy, kRemoteDesktop, "NotifyPointerMotion", sdbus::ObjectPath{pSc}, Dict{}, 1.0, 1.0)->error
+              == "org.freedesktop.portal.Error.Failed",
+          "Notify* must reject ScreenCast-owned session"
+      );
+      require(!scSession->closed(), "rejected Notify* must not close ScreenCast session");
+      fx.closeSession(pSc);
+    }
+
+    fx.closeSession(pA);
+    fx.closeSession(pB);
+    fx.pump();
+  }
+
   // --- Real Wayland server test for WaylandContext + WaylandRemoteDesktopBridge ---
 
   struct FakeWaylandServer {
@@ -1661,6 +2374,37 @@ namespace {
     };
 
     struct RdSessionObj {
+      struct WireMotion {
+        double dx = 0.0;
+        double dy = 0.0;
+      };
+      struct WireMotionAbs {
+        uint32_t monitorIndex = 0;
+        double x = 0.0;
+        double y = 0.0;
+      };
+      struct WireButton {
+        uint32_t code = 0;
+        uint32_t state = 0;
+      };
+      struct WireAxis {
+        double dx = 0.0;
+        double dy = 0.0;
+        uint32_t finish = 0;
+      };
+      struct WireAxisDiscrete {
+        uint32_t axis = 0;
+        int32_t steps = 0;
+      };
+      struct WireKeycode {
+        uint32_t code = 0;
+        uint32_t state = 0;
+      };
+      struct WireKeysym {
+        uint32_t symbol = 0;
+        uint32_t state = 0;
+      };
+
       wl_resource* resource = nullptr;
       bool destroyed = false;
       uint32_t persistMode = 0;
@@ -1670,6 +2414,13 @@ namespace {
       uint32_t prepareSerial = 0;
       uint32_t commitSerial = 0;
       uint32_t connectSerial = 0;
+      std::vector<WireMotion> motions;
+      std::vector<WireMotionAbs> absMotions;
+      std::vector<WireButton> buttons;
+      std::vector<WireAxis> axes;
+      std::vector<WireAxisDiscrete> discreteAxes;
+      std::vector<WireKeycode> keycodes;
+      std::vector<WireKeysym> keysyms;
     };
 
     std::filesystem::path runtimeDir;
@@ -1812,13 +2563,34 @@ namespace {
       auto* s = static_cast<RdSessionObj*>(wl_resource_get_user_data(res));
       s->connectSerial = serial;
     }
-    static void rdSessMotion(wl_client*, wl_resource*, wl_fixed_t, wl_fixed_t) {}
-    static void rdSessMotionAbs(wl_client*, wl_resource*, uint32_t, wl_fixed_t, wl_fixed_t) {}
-    static void rdSessButton(wl_client*, wl_resource*, uint32_t, uint32_t) {}
-    static void rdSessAxis(wl_client*, wl_resource*, wl_fixed_t, wl_fixed_t, uint32_t) {}
-    static void rdSessAxisDiscrete(wl_client*, wl_resource*, uint32_t, int32_t) {}
-    static void rdSessKeycode(wl_client*, wl_resource*, uint32_t, uint32_t) {}
-    static void rdSessKeysym(wl_client*, wl_resource*, uint32_t, uint32_t) {}
+    static void rdSessMotion(wl_client*, wl_resource* res, wl_fixed_t dx, wl_fixed_t dy) {
+      auto* s = static_cast<RdSessionObj*>(wl_resource_get_user_data(res));
+      s->motions.push_back({.dx = wl_fixed_to_double(dx), .dy = wl_fixed_to_double(dy)});
+    }
+    static void rdSessMotionAbs(wl_client*, wl_resource* res, uint32_t monitorIndex, wl_fixed_t x, wl_fixed_t y) {
+      auto* s = static_cast<RdSessionObj*>(wl_resource_get_user_data(res));
+      s->absMotions.push_back({.monitorIndex = monitorIndex, .x = wl_fixed_to_double(x), .y = wl_fixed_to_double(y)});
+    }
+    static void rdSessButton(wl_client*, wl_resource* res, uint32_t code, uint32_t state) {
+      auto* s = static_cast<RdSessionObj*>(wl_resource_get_user_data(res));
+      s->buttons.push_back({.code = code, .state = state});
+    }
+    static void rdSessAxis(wl_client*, wl_resource* res, wl_fixed_t dx, wl_fixed_t dy, uint32_t finish) {
+      auto* s = static_cast<RdSessionObj*>(wl_resource_get_user_data(res));
+      s->axes.push_back({.dx = wl_fixed_to_double(dx), .dy = wl_fixed_to_double(dy), .finish = finish});
+    }
+    static void rdSessAxisDiscrete(wl_client*, wl_resource* res, uint32_t axis, int32_t steps) {
+      auto* s = static_cast<RdSessionObj*>(wl_resource_get_user_data(res));
+      s->discreteAxes.push_back({.axis = axis, .steps = steps});
+    }
+    static void rdSessKeycode(wl_client*, wl_resource* res, uint32_t code, uint32_t state) {
+      auto* s = static_cast<RdSessionObj*>(wl_resource_get_user_data(res));
+      s->keycodes.push_back({.code = code, .state = state});
+    }
+    static void rdSessKeysym(wl_client*, wl_resource* res, uint32_t symbol, uint32_t state) {
+      auto* s = static_cast<RdSessionObj*>(wl_resource_get_user_data(res));
+      s->keysyms.push_back({.symbol = symbol, .state = state});
+    }
 
     static constexpr struct umbriel_remote_desktop_session_v1_interface kRdSessImpl = {
         .destroy = rdSessDestroy,
@@ -2019,6 +2791,67 @@ namespace {
     }
     require(gotGrant && gotStarted, "client should receive grant and started events");
 
+    // Verify all 7 notify* wire requests arrive intact at the real Wayland server!
+    session->notifyMotion(-12.5, 42.25);
+    session->notifyMotion(std::numeric_limits<double>::quiet_NaN(), 1.0); // safely dropped before wl_fixed
+    session->notifyMotionAbsolute(0U, 640.25, 360.5);
+    session->notifyButton(272U, 1U);
+    session->notifyAxis(1.5, -2.25, false);
+    session->notifyAxis(0.0, 0.0, true);
+    session->notifyAxisDiscrete(1U, -3);
+    session->notifyKeycode(30U, 1U);
+    session->notifyKeysym(0x0061U, 1U);
+    for (int i = 0; i < 20 && srv.sessions[0]->keysyms.empty(); ++i) {
+      pumpBoth();
+    }
+    require(
+        srv.sessions[0]->motions.size() == 1
+            && srv.sessions[0]->motions[0].dx == -12.5
+            && srv.sessions[0]->motions[0].dy == 42.25,
+        "Wayland server should receive exact motion request"
+    );
+    require(
+        srv.sessions[0]->absMotions.size() == 1
+            && srv.sessions[0]->absMotions[0].monitorIndex == 0U
+            && srv.sessions[0]->absMotions[0].x == 640.25
+            && srv.sessions[0]->absMotions[0].y == 360.5,
+        "Wayland server should receive exact motion_absolute request"
+    );
+    require(
+        srv.sessions[0]->buttons.size() == 1
+            && srv.sessions[0]->buttons[0].code == 272U
+            && srv.sessions[0]->buttons[0].state == 1U,
+        "Wayland server should receive exact button request"
+    );
+    require(
+        srv.sessions[0]->axes.size() == 2
+            && srv.sessions[0]->axes[0].dx == 1.5
+            && srv.sessions[0]->axes[0].dy == -2.25
+            && srv.sessions[0]->axes[0].finish == 0U
+            && srv.sessions[0]->axes[1].dx == 0.0
+            && srv.sessions[0]->axes[1].dy == 0.0
+            && srv.sessions[0]->axes[1].finish == 1U,
+        "Wayland server should receive exact axis requests"
+    );
+    require(
+        srv.sessions[0]->discreteAxes.size() == 1
+            && srv.sessions[0]->discreteAxes[0].axis == 1U
+            && srv.sessions[0]->discreteAxes[0].steps == -3,
+        "Wayland server should receive exact axis_discrete request"
+    );
+    require(
+        srv.sessions[0]->keycodes.size() == 1
+            && srv.sessions[0]->keycodes[0].code == 30U
+            && srv.sessions[0]->keycodes[0].state == 1U,
+        "Wayland server should receive exact keycode request"
+    );
+    require(
+        srv.sessions[0]->keysyms.size() == 1
+            && srv.sessions[0]->keysyms[0].symbol == 0x0061U
+            && srv.sessions[0]->keysyms[0].state == 1U,
+        "Wayland server should receive exact keysym request"
+    );
+
     session->connectEis(3U);
     for (int i = 0; i < 20 && srv.sessions[0]->connectSerial == 0; ++i) {
       pumpBoth();
@@ -2070,6 +2903,7 @@ int main(int argc, char** argv) {
   testRequestCloseAndFailureModes();
   testConnectToEisAndFdOwnership();
   testTransientScopesAndFrontendReplacement();
+  testNotifyForwardingValidationAndHandoff();
   testWaylandBridgeAndOutputGenerations();
   return EXIT_SUCCESS;
 }

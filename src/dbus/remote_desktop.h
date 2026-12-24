@@ -29,6 +29,7 @@ namespace xdpu {
         prepareStreams;
     std::function<bool(const Session&)> streamsReady;
     std::function<bool(const Session&)> streamsFailed;
+    std::function<std::vector<Session::StreamResult>(const Session&)> streamResults;
     std::function<std::vector<ScreenCastPortal::EncodedStream>(const Session&)> encodeStreams;
     int bridgeTimeoutMs = 5000;
   };

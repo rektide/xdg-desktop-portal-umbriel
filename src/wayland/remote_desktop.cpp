@@ -1,6 +1,8 @@
 #include "wayland/remote_desktop.h"
 
+#include <cmath>
 #include <map>
+#include <optional>
 #include <umbriel-remote-desktop-v1-client-protocol.h>
 #include <utility>
 #include <wayland-client.h>
@@ -10,6 +12,14 @@ namespace xdpu {
   namespace {
 
     constexpr uint32_t kReasonTransport = UMBRIEL_REMOTE_DESKTOP_SESSION_V1_REASON_TRANSPORT;
+    constexpr double kMaxWlFixed = 8000000.0;
+
+    std::optional<wl_fixed_t> toWlFixed(double value) {
+      if (!std::isfinite(value) || std::fabs(value) > kMaxWlFixed) {
+        return std::nullopt;
+      }
+      return wl_fixed_from_double(value);
+    }
 
   } // namespace
 
@@ -128,21 +138,23 @@ namespace xdpu {
 
       void notifyMotion(double dx, double dy) override {
         const auto bridge = readyBridge();
-        if (!bridge) {
+        const auto fixedDx = toWlFixed(dx);
+        const auto fixedDy = toWlFixed(dy);
+        if (!bridge || !fixedDx || !fixedDy) {
           return;
         }
-        umbriel_remote_desktop_session_v1_motion(m_state->proxy, wl_fixed_from_double(dx), wl_fixed_from_double(dy));
+        umbriel_remote_desktop_session_v1_motion(m_state->proxy, *fixedDx, *fixedDy);
         bridge->wayland.flush();
       }
 
       void notifyMotionAbsolute(uint32_t monitorIndex, double x, double y) override {
         const auto bridge = readyBridge();
-        if (!bridge) {
+        const auto fixedX = toWlFixed(x);
+        const auto fixedY = toWlFixed(y);
+        if (!bridge || !fixedX || !fixedY) {
           return;
         }
-        umbriel_remote_desktop_session_v1_motion_absolute(
-            m_state->proxy, monitorIndex, wl_fixed_from_double(x), wl_fixed_from_double(y)
-        );
+        umbriel_remote_desktop_session_v1_motion_absolute(m_state->proxy, monitorIndex, *fixedX, *fixedY);
         bridge->wayland.flush();
       }
 
@@ -157,12 +169,12 @@ namespace xdpu {
 
       void notifyAxis(double dx, double dy, bool finish) override {
         const auto bridge = readyBridge();
-        if (!bridge) {
+        const auto fixedDx = toWlFixed(dx);
+        const auto fixedDy = toWlFixed(dy);
+        if (!bridge || !fixedDx || !fixedDy) {
           return;
         }
-        umbriel_remote_desktop_session_v1_axis(
-            m_state->proxy, wl_fixed_from_double(dx), wl_fixed_from_double(dy), finish ? 1U : 0U
-        );
+        umbriel_remote_desktop_session_v1_axis(m_state->proxy, *fixedDx, *fixedDy, finish ? 1U : 0U);
         bridge->wayland.flush();
       }
 

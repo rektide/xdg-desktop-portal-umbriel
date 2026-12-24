@@ -199,6 +199,10 @@ namespace xdpu {
     // Finds a live Session in the current frontend epoch matching path, appId (including empty), and ownerKind.
     std::shared_ptr<Session> find(const std::string& path, const std::string& appId, SessionOwnerKind ownerKind) const;
 
+    // Finds a live Session in the current frontend epoch matching path and ownerKind
+    // (for methods such as RemoteDesktop.Notify* whose wire signature carries no app_id).
+    std::shared_ptr<Session> findByPath(const std::string& path, SessionOwnerKind ownerKind) const;
+
     // Finds a live Session in the current frontend epoch matching path and appId regardless of ownerKind.
     std::shared_ptr<Session> findAnyOwner(const std::string& path, const std::string& appId) const;
 
