@@ -6,6 +6,7 @@ An [xdg-desktop-portal](https://github.com/flatpak/xdg-desktop-portal) backend f
 
 - `org.freedesktop.impl.portal.GlobalShortcuts` (version 2 when the shortcut editor is installed)
 - `org.freedesktop.impl.portal.InputCapture` (version 2)
+- `org.freedesktop.impl.portal.RemoteDesktop` (version 2)
 - `org.freedesktop.impl.portal.ScreenCast`
 - `org.freedesktop.impl.portal.Screenshot`
 
@@ -63,6 +64,38 @@ A matching Umbriel build providing version 2 of `umbriel_input_capture_manager_v
 
 The application must request persistence and retain its portal restore token. Expired, revoked, malformed, or expanded grants require fresh physical approval. Clipboard sharing remains unsupported. Manage remembered grants with `umbriel input-capture-permissions` and `umbriel input-capture-revoke <id>` or `umbriel input-capture-revoke all`. Durable credentials remain in the compositor's private state store; permission listings do not expose them.
 
+## Remote desktop
+
+RemoteDesktop version 2 supports desktop-wide keyboard and pointer control, both input-only (without PipeWire) and combined with fixed whole-monitor `ScreenCast` streams. Applications use `org.freedesktop.portal.RemoteDesktop` through `xdg-desktop-portal`. Both `ConnectToEIS` (libei sender) and legacy `Notify*` input calls are supported; once `ConnectToEIS` is called on a session, held legacy input is released and input is accepted exclusively over EI.
+
+| Feature                                               | Support                                                                                   |
+| ----------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Desktop-wide keyboard                                 | Supported, device type `1`                                                                |
+| Desktop-wide pointer (relative, absolute, buttons, scroll) | Supported, device type `2`                                                           |
+| Keyboard and pointer together                         | Supported, device mask `3`                                                                |
+| `ConnectToEIS` (libei sender)                         | Supported, once per started session; regions publish `mapping_id` matching connector name |
+| Legacy `Notify*` keyboard and pointer methods         | Supported before `ConnectToEIS` handoff                                                   |
+| Combined `RemoteDesktop` + `ScreenCast`               | Supported for fixed whole monitors only (`types = 1`); no windows, regions, or changeable targets |
+| Permission approval                                   | Physical keyboard approval required; combined sessions always confirm monitor selection   |
+| Permission persistence and restore tokens             | Supported for input-only restore; combined sessions still open the monitor picker and confirm |
+| Clipboard sharing (`org.freedesktop.portal.Clipboard`) | Unsupported (`clipboard_enabled = false`)                                                 |
+| Touchscreen input                                     | Unsupported                                                                               |
+
+Permission is enforced by Umbriel. Press **Enter** on a physical keyboard to allow one session. When the application requests persistence (`persist_mode` 1 or 2), physical **R** remembers the input grant for the lifetime shown: while the application runs, or until revoked. Any other non-modifier physical key or pointer click denies the request. Virtual keyboards, XTest, and already-authorized EI devices cannot approve or remember control. Restoring an input-only session with a valid portal restore token skips the prompt; combined sessions still run the monitor chooser and require physical confirmation, and changing or unplugging a selected monitor closes the combined session.
+
+Press **Ctrl+Alt+Escape** on a physical keyboard to stop active or pending remote desktop control immediately and release all held keys and buttons. Session locking, VT/session deactivation, application or portal failure, and `Session.Close` also end remote control. Manage remembered grants and stop active sessions with:
+
+```sh
+umbriel remote-desktop-permissions
+umbriel remote-desktop-permissions --json
+umbriel remote-desktop-revoke <id>
+umbriel remote-desktop-revoke all
+```
+
+Durable grants live in Umbriel's private state store (`$XDG_STATE_HOME/umbriel/remote-desktop-permissions.json`); permission listings never expose restore credentials.
+
+A matching Umbriel build providing version 1 of `umbriel_remote_desktop_manager_v1` is required. When the compositor lacks this bridge, `AvailableDeviceTypes` reports `0` and session creation fails rather than falling back to XTest. The installed `data/umbriel-portals.conf` routes both `RemoteDesktop` and `ScreenCast` to `umbriel` via `default=umbriel;gtk`; any custom `portals.conf` override must route both interfaces to `umbriel` for combined sessions to work.
+
 ## Building
 
 Requires Meson >= 1.3 and a C++23 compiler.
@@ -78,7 +111,7 @@ Requires Meson >= 1.3 and a C++23 compiler.
 - cairo
 - tomlplusplus
 - For the share picker (`-Dpicker=false` omits it): EGL, GLESv2, wayland-egl, freetype2, fontconfig, cairo-ft, pango (>= 1.50), harfbuzz, xkbcommon, glib-2.0, nlohmann_json, and the `stb/stb_image_resize2.h` header
-- libei >= 1.3 (pkg-config `libei-1.0`, only when tests are enabled, for the input-capture receiver helper)
+- libei >= 1.3 (pkg-config `libei-1.0`, only when tests are enabled, for the input-capture and remote-desktop test helpers)
 
 The portal daemon forwards Umbriel's EIS connection FD and does not link libei itself. Pass `-Dtests=false` to Meson to omit test helpers and the test-only libei dependency. The Nix package supplies libei through its check inputs, and the development shell includes it for integration checks.
 
@@ -190,6 +223,18 @@ bash ../umbriel/tests/input_capture.sh ../umbriel/build-debug ./build-debug /pat
 ```
 
 The check exercises v2 session creation, physical approval and denial, unauthorized cancellation, key and pointer capture, local event suppression, held-input cleanup, emergency release, session locking, output changes, disconnects, and fresh permission requests. It leaves the host compositor and session services unchanged.
+
+## RemoteDesktop verification
+
+The sender test helper (`remote-desktop-test-client`) is built when Meson's `tests` option is enabled. The joint integration check lives in the Umbriel repository and runs against an isolated private D-Bus session, `xdg-permission-store`, isolated headless Umbriel with backend-boundary physical input devices, real `xdg-desktop-portal` (verified with version 1.22.1), and an isolated PipeWire daemon for combined sessions.
+
+After building both repositories with tests and Umbriel's harness clients enabled, run from the Umbriel repository:
+
+```sh
+bash tests/remote_desktop.sh build-debug "$PORTAL_BUILD" "$FRONTEND"
+```
+
+The check verifies protocol XML parity, v2 discovery (`version == 2`, `AvailableDeviceTypes == 3`), input-only sessions without PipeWire, legacy `Notify*` delivery and post-`ConnectToEIS` cutoff, real `libei` sender injection, combined `RemoteDesktop` + `ScreenCast` monitor streams with matching `mapping_id` regions and `OpenPipeWireRemote`, durable restore tokens, `umbriel remote-desktop-permissions` / `remote-desktop-revoke`, and physical `Ctrl+Alt+Escape` emergency stop. It leaves the host compositor and session services unchanged.
 
 ## License
 

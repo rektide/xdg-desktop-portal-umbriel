@@ -208,6 +208,11 @@ if get_option('tests')
     'tests/input_capture_client.cpp',
     dependencies: [sdbus_dep, libei_test_dep],
   )
+  executable(
+    'remote-desktop-test-client',
+    'tests/remote_desktop_client.cpp',
+    dependencies: [sdbus_dep, libei_test_dep],
+  )
 
   buffer_params_test = executable(
     'pipewire-buffer-params-test',
