@@ -8,7 +8,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fcntl.h>
+#include <format>
 #include <fstream>
 #include <functional>
 #include <libei.h>
@@ -59,7 +61,8 @@ namespace {
 
   class Client {
   public:
-    explicit Client(bool dropEisBeforeHandshake) : m_dropEisBeforeHandshake(dropEisBeforeHandshake) {
+    Client(bool dropEisBeforeHandshake, bool requireShmSeal)
+        : m_dropEisBeforeHandshake(dropEisBeforeHandshake), m_requireShmSeal(requireShmSeal) {
       m_bus = sdbus::createSessionBusConnection();
       m_portal = sdbus::createProxy(
           *m_bus, sdbus::ServiceName{"org.freedesktop.portal.Desktop"},
@@ -182,12 +185,53 @@ namespace {
         m_pwLoop = nullptr;
       }
       m_pwSourceNode = 0;
+      m_pwRequireShmSeal = false;
       m_pwFrames = 0;
       m_pwLastWidth = 0;
       m_pwLastHeight = 0;
       m_pwLastPixels = {};
       m_pwInfo = {};
       m_pwError.clear();
+    }
+
+    static std::string spaDataTypeName(uint32_t type) {
+      switch (type) {
+      case SPA_DATA_MemFd:
+        return "MemFd";
+      case SPA_DATA_DmaBuf:
+        return "DmaBuf";
+      case SPA_DATA_MemPtr:
+        return "MemPtr";
+      case SPA_DATA_MemId:
+        return "MemId";
+      case SPA_DATA_Invalid:
+        return "Invalid";
+      default:
+        return std::to_string(type);
+      }
+    }
+
+    static std::string spaVideoFormatName(uint32_t format) {
+      switch (format) {
+      case SPA_VIDEO_FORMAT_BGRx:
+        return "BGRx";
+      case SPA_VIDEO_FORMAT_BGRA:
+        return "BGRA";
+      case SPA_VIDEO_FORMAT_RGBx:
+        return "RGBx";
+      case SPA_VIDEO_FORMAT_RGBA:
+        return "RGBA";
+      case SPA_VIDEO_FORMAT_xRGB:
+        return "xRGB";
+      case SPA_VIDEO_FORMAT_ARGB:
+        return "ARGB";
+      case SPA_VIDEO_FORMAT_xBGR:
+        return "xBGR";
+      case SPA_VIDEO_FORMAT_ABGR:
+        return "ABGR";
+      default:
+        return std::to_string(format);
+      }
     }
 
     void failPipeWire(std::string message) {
@@ -213,7 +257,10 @@ namespace {
         self.failPipeWire("cannot parse negotiated video format");
         return;
       }
-      std::println("pw-format width={} height={}", self.m_pwInfo.size.width, self.m_pwInfo.size.height);
+      std::println(
+          "pw-format width={} height={} format={}", self.m_pwInfo.size.width, self.m_pwInfo.size.height,
+          spaVideoFormatName(self.m_pwInfo.format)
+      );
       std::array<uint8_t, 1024> storage{};
       spa_pod_builder builder = SPA_POD_BUILDER_INIT(storage.data(), storage.size());
       const spa_pod* params[]{
@@ -243,39 +290,92 @@ namespace {
         const spa_data& pixels = spaBuffer->datas[0];
         const uint32_t width = self.m_pwInfo.size.width;
         const uint32_t height = self.m_pwInfo.size.height;
-        if (pixels.data != nullptr
-            && pixels.chunk != nullptr
+        if (pixels.chunk != nullptr
             && pixels.chunk->size != 0U
             && width != 0U
             && height != 0U
             && pixels.chunk->stride > 0
             && (pixels.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) == 0U) {
           const auto stride = static_cast<uint32_t>(pixels.chunk->stride);
-          const uint64_t required = static_cast<uint64_t>(stride) * (height - 1U) + static_cast<uint64_t>(width) * 4U;
-          if (static_cast<uint64_t>(pixels.chunk->offset) + required > pixels.maxsize) {
-            self.failPipeWire("video frame exceeds mapped buffer");
-          } else {
-            const auto* bytes = static_cast<const uint8_t*>(pixels.data) + pixels.chunk->offset;
-            std::array<uint32_t, 4> actual{};
-            for (uint32_t i = 0; i < actual.size(); ++i) {
-              const uint32_t x = ((i & 1U) != 0U ? 3U : 1U) * width / 4U;
-              const uint32_t y = ((i & 2U) != 0U ? 3U : 1U) * height / 4U;
-              const uint8_t* pixel = bytes + static_cast<size_t>(y) * stride + static_cast<size_t>(x) * 4U;
-              actual[i] = (static_cast<uint32_t>(pixel[2]) << 16U) | (static_cast<uint32_t>(pixel[1]) << 8U) | pixel[0];
-            }
-            const bool nonZero = std::ranges::any_of(actual, [](uint32_t px) { return px != 0U; });
-            ++self.m_pwFrames;
-            if (self.m_pwFrames <= 5U
-                || width != self.m_pwLastWidth
-                || height != self.m_pwLastHeight
-                || actual != self.m_pwLastPixels) {
-              self.m_pwLastWidth = width;
-              self.m_pwLastHeight = height;
-              self.m_pwLastPixels = actual;
-              std::println(
-                  "pw-frame={}x{} number={} node={} pixels={:06x},{:06x},{:06x},{:06x} nonzero={}", width, height,
-                  self.m_pwFrames, self.m_pwSourceNode, actual[0], actual[1], actual[2], actual[3], nonZero ? 1U : 0U
+          const std::string dataType = spaDataTypeName(pixels.type);
+          const std::string formatName = spaVideoFormatName(self.m_pwInfo.format);
+          std::string sealsText = "none";
+          bool planeOk = true;
+          if (pixels.type == SPA_DATA_MemFd) {
+            if (pixels.fd < 0) {
+              sealsText = "err";
+              planeOk = false;
+              self.failPipeWire(
+                  std::format(
+                      "PipeWire MemFd plane ({}x{} format={} stride={}) has invalid fd {}", width, height, formatName,
+                      stride, pixels.fd
+                  )
               );
+            } else {
+              errno = 0;
+              const int seals = fcntl(static_cast<int>(pixels.fd), F_GET_SEALS);
+              if (seals < 0) {
+                sealsText = "err";
+                planeOk = false;
+                self.failPipeWire(
+                    std::format(
+                        "F_GET_SEALS failed on PipeWire MemFd plane ({}x{} format={} stride={}): {}", width, height,
+                        formatName, stride, std::strerror(errno)
+                    )
+                );
+              } else {
+                sealsText = std::format("0x{:x}", static_cast<unsigned int>(seals));
+                if ((seals & F_SEAL_SHRINK) == 0) {
+                  planeOk = false;
+                  self.failPipeWire(
+                      std::format(
+                          "PipeWire MemFd plane ({}x{} format={} stride={}) is missing F_SEAL_SHRINK (seals={})", width,
+                          height, formatName, stride, sealsText
+                      )
+                  );
+                }
+              }
+            }
+          } else if (self.m_pwRequireShmSeal) {
+            planeOk = false;
+            self.failPipeWire(
+                std::format(
+                    "expected sealed SPA_DATA_MemFd plane ({}x{} format={} stride={}), got data_type={}", width, height,
+                    formatName, stride, dataType
+                )
+            );
+          }
+
+          if (planeOk && pixels.data != nullptr) {
+            const uint64_t required = static_cast<uint64_t>(stride) * (height - 1U) + static_cast<uint64_t>(width) * 4U;
+            if (static_cast<uint64_t>(pixels.chunk->offset) + required > pixels.maxsize) {
+              self.failPipeWire("video frame exceeds mapped buffer");
+            } else {
+              const auto* bytes = static_cast<const uint8_t*>(pixels.data) + pixels.chunk->offset;
+              std::array<uint32_t, 4> actual{};
+              for (uint32_t i = 0; i < actual.size(); ++i) {
+                const uint32_t x = ((i & 1U) != 0U ? 3U : 1U) * width / 4U;
+                const uint32_t y = ((i & 2U) != 0U ? 3U : 1U) * height / 4U;
+                const uint8_t* pixel = bytes + static_cast<size_t>(y) * stride + static_cast<size_t>(x) * 4U;
+                actual[i] =
+                    (static_cast<uint32_t>(pixel[2]) << 16U) | (static_cast<uint32_t>(pixel[1]) << 8U) | pixel[0];
+              }
+              const bool nonZero = std::ranges::any_of(actual, [](uint32_t px) { return px != 0U; });
+              ++self.m_pwFrames;
+              if (self.m_pwFrames <= 5U
+                  || width != self.m_pwLastWidth
+                  || height != self.m_pwLastHeight
+                  || actual != self.m_pwLastPixels) {
+                self.m_pwLastWidth = width;
+                self.m_pwLastHeight = height;
+                self.m_pwLastPixels = actual;
+                std::println(
+                    "pw-frame={}x{} number={} node={} pixels={:06x},{:06x},{:06x},{:06x} nonzero={} data_type={} "
+                    "seals={} format={} stride={}",
+                    width, height, self.m_pwFrames, self.m_pwSourceNode, actual[0], actual[1], actual[2], actual[3],
+                    nonZero ? 1U : 0U, dataType, sealsText, formatName, stride
+                );
+              }
             }
           }
         }
@@ -283,7 +383,7 @@ namespace {
       pw_stream_queue_buffer(self.m_pwStream, buffer);
     }
 
-    void startPipeWireConsumer(sdbus::UnixFd fd, uint32_t nodeId) {
+    void startPipeWireConsumer(sdbus::UnixFd fd, uint32_t nodeId, bool requireShmSeal) {
       if (!fd.isValid()) {
         throw std::runtime_error("OpenPipeWireRemote returned an invalid file descriptor");
       }
@@ -352,6 +452,7 @@ namespace {
           SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&rate, &minRate, &maxRate)
       ))};
       m_pwSourceNode = nodeId;
+      m_pwRequireShmSeal = requireShmSeal;
       if (pw_stream_connect(m_pwStream, PW_DIRECTION_INPUT, m_pwSourceNode, PW_STREAM_FLAG_MAP_BUFFERS, params, 1)
           < 0) {
         clearPipeWire();
@@ -580,14 +681,26 @@ namespace {
         std::println("pipewire-fd ok={}", fd.get() >= 0 ? 1U : 0U);
       } else if (action == "consume-pipewire") {
         uint32_t nodeId = m_lastStreamNode;
-        input >> nodeId;
+        bool requireShmSeal = m_requireShmSeal;
+        std::string token;
+        while (input >> token) {
+          if (token == "--require-shm-seal") {
+            requireShmSeal = true;
+          } else {
+            int32_t parsed = 0;
+            if (!parseInt32(token, parsed) || parsed <= 0) {
+              throw std::runtime_error("invalid consume-pipewire argument: " + token);
+            }
+            nodeId = static_cast<uint32_t>(parsed);
+          }
+        }
         sdbus::UnixFd fd;
         m_portal->callMethod("OpenPipeWireRemote")
             .onInterface(kScreenCastInterface)
             .withArguments(m_session, Dict{})
             .storeResultsTo(fd);
         std::println("pipewire-fd ok={}", fd.get() >= 0 ? 1U : 0U);
-        startPipeWireConsumer(std::move(fd), nodeId);
+        startPipeWireConsumer(std::move(fd), nodeId, requireShmSeal);
       } else if (action == "save-token") {
         std::string path;
         input >> path;
@@ -913,6 +1026,7 @@ namespace {
     ei_device* m_pointerRel = nullptr;
     ei_device* m_pointerAbs = nullptr;
     bool m_dropEisBeforeHandshake = false;
+    bool m_requireShmSeal = false;
     bool m_waitingForClose = false;
     std::chrono::steady_clock::time_point m_closeDeadline;
     uint32_t m_sessionClosedCount = 0;
@@ -925,6 +1039,7 @@ namespace {
     spa_hook m_pwStreamListener{};
     spa_video_info_raw m_pwInfo{};
     uint32_t m_pwSourceNode = 0;
+    bool m_pwRequireShmSeal = false;
     uint64_t m_pwFrames = 0;
     uint32_t m_pwLastWidth = 0;
     uint32_t m_pwLastHeight = 0;
@@ -937,11 +1052,21 @@ namespace {
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IOLBF, 0);
   try {
-    const bool dropEisBeforeHandshake = argc == 2 && std::string_view(argv[1]) == "--drop-eis-before-handshake";
-    if (argc != 1 && !dropEisBeforeHandshake) {
-      throw std::runtime_error("usage: remote-desktop-test-client [--drop-eis-before-handshake]");
+    bool dropEisBeforeHandshake = false;
+    bool requireShmSeal = false;
+    for (int i = 1; i < argc; ++i) {
+      const std::string_view arg(argv[i]);
+      if (arg == "--drop-eis-before-handshake") {
+        dropEisBeforeHandshake = true;
+      } else if (arg == "--require-shm-seal") {
+        requireShmSeal = true;
+      } else {
+        throw std::runtime_error(
+            "usage: remote-desktop-test-client [--drop-eis-before-handshake] [--require-shm-seal]"
+        );
+      }
     }
-    Client client(dropEisBeforeHandshake);
+    Client client(dropEisBeforeHandshake, requireShmSeal);
     client.run();
     return 0;
   } catch (const std::exception& error) {
