@@ -661,7 +661,7 @@ namespace xdpu {
           return;
         }
         // Defer teardown out of the PipeWire state callback.
-        loop.addTimer(0, [weakSession] {
+        loop.defer([weakSession] {
           if (const auto live = weakSession.lock()) {
             if (!live->closed()) {
               live->closeByBackend();
@@ -671,7 +671,7 @@ namespace xdpu {
       };
     }
     if (streamsFailed()) {
-      loop.addTimer(0, [weakSession] {
+      loop.defer([weakSession] {
         if (const auto live = weakSession.lock()) {
           if (!live->closed()) {
             live->closeByBackend();

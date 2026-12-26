@@ -57,6 +57,26 @@ namespace {
   constexpr auto kSession = "org.freedesktop.impl.portal.Session";
   constexpr auto kIntrospectable = "org.freedesktop.DBus.Introspectable";
   constexpr auto kProperties = "org.freedesktop.DBus.Properties";
+  constexpr std::string_view kOldCredential = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  constexpr std::string_view kRotatedCredential = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+  constexpr std::string_view kUnsolicitedCredential =
+      "111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000";
+  constexpr std::string_view kTransientCredential = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  constexpr std::string_view kFrontendTransientCredential =
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  constexpr std::string_view kWaylandInCredential = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+  constexpr std::string_view kWaylandGrantCredential =
+      "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+  constexpr std::string_view kMixedHexCredential = "0123456789abcdefABCDEF0123456789abcdefABCDEF0123456789abcdefABCD";
+
+  static_assert(kOldCredential.size() == 64);
+  static_assert(kRotatedCredential.size() == 64);
+  static_assert(kUnsolicitedCredential.size() == 64);
+  static_assert(kTransientCredential.size() == 64);
+  static_assert(kFrontendTransientCredential.size() == 64);
+  static_assert(kWaylandInCredential.size() == 64);
+  static_assert(kWaylandGrantCredential.size() == 64);
+  static_assert(kMixedHexCredential.size() == 64);
 
   void require(bool condition, const char* message, const std::source_location& loc = std::source_location::current()) {
     if (!condition) {
@@ -1118,7 +1138,7 @@ namespace {
                     {"persist_mode", sdbus::Variant{uint32_t{2}}},
                     {"restore_data",
                      sdbus::Variant{
-                         RestoreTuple{"umbriel-remote-desktop", 1U, sdbus::Variant{std::string("old-secret")}}
+                         RestoreTuple{"umbriel-remote-desktop", 1U, sdbus::Variant{std::string(kOldCredential)}}
                      }},
                 }
           )
@@ -1174,7 +1194,7 @@ namespace {
       require(
           bs->persistenceSet
               && bs->persistMode == 2U
-              && bs->restoreCredential == "old-secret"
+              && bs->restoreCredential == kOldCredential
               && bs->appInstance == ":1.1",
           "setPersistence must forward mode, credential, and appInstance"
       );
@@ -1203,7 +1223,7 @@ namespace {
       fx.completeVideoReady();
 
       fx.until([&] { return bs->commitCount == 1; });
-      bs->events.onGrant(bs->lastCommitSerial, 2U, "rotated-secret");
+      bs->events.onGrant(bs->lastCommitSerial, 2U, std::string(kRotatedCredential));
       bs->events.onStarted(bs->lastCommitSerial, 0U, 3U);
       fx.until([&] { return startReply->done; });
 
@@ -1215,7 +1235,7 @@ namespace {
       require(
           std::get<0>(rd) == "umbriel-remote-desktop"
               && std::get<1>(rd) == 1U
-              && std::get<2>(rd).get<std::string>() == "rotated-secret",
+              && std::get<2>(rd).get<std::string>() == kRotatedCredential,
           "restore_data must encode vendor/version/credential"
       );
       const auto streams = startReply->results.at("streams").get<std::vector<EncodedStream>>();
@@ -1499,7 +1519,7 @@ namespace {
       fx.until([&] { return fx.pendingVideo.has_value(); });
       fx.completeVideoReady();
       fx.until([&] { return bs->commitCount == 1; });
-      bs->events.onGrant(bs->lastCommitSerial, 2U, "unsolicited");
+      bs->events.onGrant(bs->lastCommitSerial, 2U, std::string(kUnsolicitedCredential));
       fx.until([&] { return reply->done; });
       require(reply->status == 2 && bs->destroyed && fx.mockStreams.empty(), "unexpected grant must fail and clean up");
     }
@@ -1821,7 +1841,7 @@ namespace {
       auto bs = fx.bridge.latestSession();
       bs->events.onPrepared(bs->lastPrepareSerial, 0U, 3U);
       fx.until([&] { return bs->commitCount == 1; });
-      bs->events.onGrant(bs->lastCommitSerial, 1U, "transient-cred");
+      bs->events.onGrant(bs->lastCommitSerial, 1U, std::string(kTransientCredential));
       bs->events.onStarted(bs->lastCommitSerial, 0U, 3U);
       fx.until([&] { return r->done; });
       require(r->status == 0 && r->results.at("persist_mode").get<uint32_t>() == 1U, "mode1 Start should succeed");
@@ -1868,7 +1888,7 @@ namespace {
       auto bs = fx.bridge.latestSession();
       bs->events.onPrepared(bs->lastPrepareSerial, 0U, 3U);
       fx.until([&] { return bs->commitCount == 1; });
-      bs->events.onGrant(bs->lastCommitSerial, 1U, "fe-transient-cred");
+      bs->events.onGrant(bs->lastCommitSerial, 1U, std::string(kFrontendTransientCredential));
       bs->events.onStarted(bs->lastCommitSerial, 0U, 3U);
       fx.until([&] { return r->done; });
       require(r->status == 0, "fe_replace Start should succeed");
@@ -2876,7 +2896,7 @@ namespace {
             },
         .onGrant =
             [&](uint32_t serial, uint32_t mode, const std::string& cred) {
-              require(serial == 2U && mode == 1U && cred == "wl-cred", "unexpected grant event");
+              require(serial == 2U && mode == 1U && cred == kWaylandGrantCredential, "unexpected grant event");
               gotGrant = true;
             },
         .onStarted =
@@ -2893,7 +2913,7 @@ namespace {
         .onClosed = {},
     });
 
-    session->setPersistence(1U, "in-cred", ":1.55");
+    session->setPersistence(1U, kWaylandInCredential, ":1.55");
     session->addMonitor({
         .output = resolvedDp1Again->output,
         .generation = resolvedDp1Again->generation,
@@ -2910,7 +2930,7 @@ namespace {
     require(!srv.sessions.empty() && srv.sessions[0]->prepareSerial == 1U, "server should receive prepare");
     require(
         srv.sessions[0]->persistMode == 1U
-            && srv.sessions[0]->credential == "in-cred"
+            && srv.sessions[0]->credential == kWaylandInCredential
             && srv.sessions[0]->appInstance == ":1.55",
         "server should receive set_persistence"
     );
@@ -2929,7 +2949,9 @@ namespace {
     for (int i = 0; i < 20 && srv.sessions[0]->commitSerial == 0; ++i) {
       pumpBoth();
     }
-    umbriel_remote_desktop_session_v1_send_grant(srv.sessions[0]->resource, 2U, 1U, "wl-cred");
+    umbriel_remote_desktop_session_v1_send_grant(
+        srv.sessions[0]->resource, 2U, 1U, std::string(kWaylandGrantCredential).c_str()
+    );
     umbriel_remote_desktop_session_v1_send_started(srv.sessions[0]->resource, 2U, 0U, 3U);
     for (int i = 0; i < 20 && !(gotGrant && gotStarted); ++i) {
       pumpBoth();
@@ -3080,10 +3102,231 @@ namespace {
     loop.removeFd(srvWatch);
   }
 
+  void testLoopDefer() {
+    const size_t baselineFds = countOpenFds();
+    bool teardownCleanupRan = false;
+    bool nestedTeardownCleanupRan = false;
+
+    {
+      xdpu::Loop loop;
+      const size_t loopFds = countOpenFds();
+      require(loopFds == baselineFds + 2, "Loop should allocate only epollfd and one persistent eventfd");
+
+      std::vector<int> order;
+      loop.defer({}); // empty callback must be a safe no-op
+      for (int i = 0; i < 16; ++i) {
+        loop.defer([&order, i] { order.push_back(i); });
+      }
+      loop.defer([&] {
+        order.push_back(100);
+        loop.defer([&] {
+          order.push_back(200);
+          loop.defer([&] {
+            order.push_back(300);
+            loop.quit();
+          });
+        });
+      });
+
+      // Queuing many deferred callbacks must not allocate any extra file descriptors.
+      require(countOpenFds() == loopFds, "Loop::defer must not allocate per-call file descriptors");
+
+      loop.run();
+
+      require(order.size() == 19, "all queued and nested deferred callbacks must run");
+      for (int i = 0; i < 16; ++i) {
+        require(order[static_cast<size_t>(i)] == i, "initial deferred batch must run in FIFO order");
+      }
+      require(order[16] == 100 && order[17] == 200 && order[18] == 300, "nested defer callbacks must run cleanly");
+      require(countOpenFds() == loopFds, "FD count must remain constant after draining deferred callbacks");
+
+      // Cross-thread defer wakes epoll_wait safely without allocating FDs.
+      bool fromWorker = false;
+      std::thread worker([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        loop.defer([&] {
+          fromWorker = true;
+          loop.quit();
+        });
+      });
+      loop.run();
+      worker.join();
+      require(fromWorker, "cross-thread Loop::defer must wake epoll_wait and execute callback");
+      require(countOpenFds() == loopFds, "cross-thread Loop::defer must not allocate extra FDs");
+
+      // Callbacks queued after loop stops must still drain cleanly on Loop::~Loop().
+      loop.defer([&] {
+        teardownCleanupRan = true;
+        loop.defer([&] { nestedTeardownCleanupRan = true; });
+      });
+    }
+
+    require(teardownCleanupRan && nestedTeardownCleanupRan, "Loop::~Loop must drain remaining deferred cleanups");
+    require(countOpenFds() == baselineFds, "Loop::~Loop must close epollfd and eventfd without leaking FDs");
+  }
+
+  void testRestoreCredentialValidation() {
+    PortalFixture fx;
+
+    const std::vector<std::pair<std::string, std::string>> malformedCases{
+        {"65byte_hex", std::string(65, 'a')},          {"63byte_hex", std::string(63, 'a')},
+        {"64byte_nonhex", std::string(63, 'a') + 'g'}, {"empty", ""},
+        {"4096byte_hex", std::string(4096, 'b')},
+    };
+
+    // Malformed v1 restore_data with persist_mode=0 degrades to cache miss (no setPersistence call) and Starts cleanly.
+    for (const auto& [label, badCred] : malformedCases) {
+      const std::string p = "/org/freedesktop/portal/desktop/session/1_1/bad_v1_m0_" + label;
+      require(
+          fx.call(
+                *fx.proxy, kRemoteDesktop, "CreateSession", sdbus::ObjectPath{fx.handle()}, sdbus::ObjectPath{p},
+                std::string("app.cred"), Dict{}
+          )
+                  ->status
+              == 0,
+          "CreateSession should succeed for malformed restore_data case"
+      );
+      require(
+          fx.call(
+                *fx.proxy, kRemoteDesktop, "SelectDevices", sdbus::ObjectPath{fx.handle()}, sdbus::ObjectPath{p},
+                std::string("app.cred"),
+                Dict{
+                    {"persist_mode", sdbus::Variant{uint32_t{0}}},
+                    {"restore_data",
+                     sdbus::Variant{RestoreTuple{"umbriel-remote-desktop", 1U, sdbus::Variant{badCred}}}}
+                }
+          )->status
+              == 0,
+          "malformed v1 restore_data must be accepted as cache miss in SelectDevices"
+      );
+
+      const size_t prevSessions = fx.bridge.sessions.size();
+      auto startReply = fx.callAsync(
+          *fx.proxy, kRemoteDesktop, "Start", sdbus::ObjectPath{fx.handle()}, sdbus::ObjectPath{p},
+          std::string("app.cred"), std::string{}, Dict{}
+      );
+      fx.until([&] {
+        return fx.bridge.sessions.size() == prevSessions + 1 && fx.bridge.latestSession()->prepareCount == 1;
+      });
+      const auto bs = fx.bridge.latestSession();
+      require(!bs->persistenceSet, "malformed v1 restore_data with mode 0 must not call setPersistence");
+
+      bs->events.onPrepared(bs->lastPrepareSerial, 0U, 3U);
+      fx.until([&] { return bs->commitCount == 1; });
+      bs->events.onStarted(bs->lastCommitSerial, 0U, 3U);
+      fx.until([&] { return startReply->done; });
+      require(startReply->status == 0, "Start must succeed normally after malformed v1 restore_data cache miss");
+      fx.closeSession(p);
+      fx.pump();
+    }
+
+    // Malformed 65-byte and non-hex v1 restore_data with persist_mode=2 forward empty credential (prompting normally).
+    for (const auto& [label, badCred] : std::vector<std::pair<std::string, std::string>>{
+             {"65byte", std::string(65, 'f')}, {"nonhex", std::string(63, '0') + 'Z'}
+         }) {
+      const std::string p = "/org/freedesktop/portal/desktop/session/1_1/bad_v1_m2_" + label;
+      require(
+          fx.call(
+                *fx.proxy, kRemoteDesktop, "CreateSession", sdbus::ObjectPath{fx.handle()}, sdbus::ObjectPath{p},
+                std::string("app.cred2"), Dict{}
+          )
+                  ->status
+              == 0,
+          "CreateSession should succeed for mode-2 cache-miss case"
+      );
+      require(
+          fx.call(
+                *fx.proxy, kRemoteDesktop, "SelectDevices", sdbus::ObjectPath{fx.handle()}, sdbus::ObjectPath{p},
+                std::string("app.cred2"),
+                Dict{
+                    {"persist_mode", sdbus::Variant{uint32_t{2}}},
+                    {"restore_data",
+                     sdbus::Variant{RestoreTuple{"umbriel-remote-desktop", 1U, sdbus::Variant{badCred}}}}
+                }
+          )->status
+              == 0,
+          "malformed v1 restore_data with mode 2 must succeed as cache miss"
+      );
+
+      const size_t prevSessions = fx.bridge.sessions.size();
+      auto startReply = fx.callAsync(
+          *fx.proxy, kRemoteDesktop, "Start", sdbus::ObjectPath{fx.handle()}, sdbus::ObjectPath{p},
+          std::string("app.cred2"), std::string{}, Dict{}
+      );
+      fx.until([&] {
+        return fx.bridge.sessions.size() == prevSessions + 1 && fx.bridge.latestSession()->prepareCount == 1;
+      });
+      const auto bs = fx.bridge.latestSession();
+      require(
+          bs->persistenceSet && bs->persistMode == 2U && bs->restoreCredential.empty(),
+          "malformed v1 restore_data with mode 2 must forward empty credential"
+      );
+
+      bs->events.onPrepared(bs->lastPrepareSerial, 0U, 3U);
+      fx.until([&] { return bs->commitCount == 1; });
+      bs->events.onGrant(bs->lastCommitSerial, 2U, std::string(kRotatedCredential));
+      bs->events.onStarted(bs->lastCommitSerial, 0U, 3U);
+      fx.until([&] { return startReply->done; });
+      require(startReply->status == 0, "mode-2 Start must succeed normally after cache miss");
+      fx.closeSession(p);
+      fx.pump();
+    }
+
+    // Valid mixed-case 64-hex v1 restore_data is forwarded verbatim.
+    {
+      const std::string p = "/org/freedesktop/portal/desktop/session/1_1/good_v1_mixed";
+      require(
+          fx.call(
+                *fx.proxy, kRemoteDesktop, "CreateSession", sdbus::ObjectPath{fx.handle()}, sdbus::ObjectPath{p},
+                std::string("app.good"), Dict{}
+          )
+                  ->status
+              == 0,
+          "CreateSession should succeed"
+      );
+      require(
+          fx.call(
+                *fx.proxy, kRemoteDesktop, "SelectDevices", sdbus::ObjectPath{fx.handle()}, sdbus::ObjectPath{p},
+                std::string("app.good"),
+                Dict{
+                    {"persist_mode", sdbus::Variant{uint32_t{2}}},
+                    {"restore_data",
+                     sdbus::Variant{
+                         RestoreTuple{"umbriel-remote-desktop", 1U, sdbus::Variant{std::string(kMixedHexCredential)}}
+                     }}
+                }
+          )->status
+              == 0,
+          "valid 64-hex v1 restore_data should succeed"
+      );
+      const size_t prevSessions = fx.bridge.sessions.size();
+      auto startReply = fx.callAsync(
+          *fx.proxy, kRemoteDesktop, "Start", sdbus::ObjectPath{fx.handle()}, sdbus::ObjectPath{p},
+          std::string("app.good"), std::string{}, Dict{}
+      );
+      fx.until([&] {
+        return fx.bridge.sessions.size() == prevSessions + 1 && fx.bridge.latestSession()->prepareCount == 1;
+      });
+      const auto bs = fx.bridge.latestSession();
+      require(
+          bs->persistenceSet && bs->persistMode == 2U && bs->restoreCredential == kMixedHexCredential,
+          "valid 64-hex restore credential must be forwarded verbatim"
+      );
+      bs->events.onPrepared(bs->lastPrepareSerial, 0U, 3U);
+      fx.until([&] { return bs->commitCount == 1; });
+      bs->events.onStarted(bs->lastCommitSerial, 0U, 3U);
+      fx.until([&] { return startReply->done; });
+      require(startReply->status == 0, "Start with valid 64-hex restore_data should succeed");
+      fx.closeSession(p);
+      fx.pump();
+    }
+  }
+
 } // namespace
 
 int main(int argc, char** argv) {
   require(argc >= 2, "expected path to vendored org.freedesktop.impl.portal.RemoteDesktop.xml");
+  testLoopDefer();
   testIntrospectionAndProperties(argv[1]);
   testAuthAndNotifyMethods();
   testCreateCollisionOwnershipAndSelectionValidation();
@@ -3092,6 +3335,7 @@ int main(int argc, char** argv) {
   testConnectToEisAndFdOwnership();
   testTransientScopesAndFrontendReplacement();
   testNotifyForwardingValidationAndHandoff();
+  testRestoreCredentialValidation();
   testWaylandBridgeAndOutputGenerations();
   return EXIT_SUCCESS;
 }

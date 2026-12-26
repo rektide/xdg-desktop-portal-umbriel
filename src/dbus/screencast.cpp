@@ -792,7 +792,7 @@ namespace xdpu {
           // Bind failure teardown to this exact Session instance via weak_ptr (never by path),
           // and defer teardown outside the Wayland/PipeWire callback stack.
           auto streamClosedHandler = [loopPtr, weakSession] {
-            loopPtr->addTimer(0, [weakSession] {
+            loopPtr->defer([weakSession] {
               if (const auto live = weakSession.lock(); live && !live->closed()) {
                 live->closeByBackend();
               }

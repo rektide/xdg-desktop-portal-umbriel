@@ -1,16 +1,20 @@
 #include "loop/loop.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <print>
 #include <stdexcept>
 #include <string>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace xdpu {
 
@@ -40,12 +44,51 @@ namespace xdpu {
     };
 
     int epollFd = -1;
+    int deferFd = -1;
+    int deferFdId = 0;
     int nextId = 1;
     bool running = false;
+    bool destroying = false;
+    std::atomic<bool> deferNeedsPoll{false};
+    std::mutex deferMutex;
+    std::vector<DeferredCallback> deferred;
     std::map<int, FdEntry> fds;
     std::map<int, TimerEntry> timers;
 
     int allocateId() { return nextId++; }
+
+    bool hasDeferred() {
+      std::scoped_lock lock(deferMutex);
+      return !deferred.empty();
+    }
+
+    void drainDeferred() {
+      if (deferFd >= 0) {
+        uint64_t value = 0;
+        while (::read(deferFd, &value, sizeof(value)) < 0) {
+          if (errno == EINTR) {
+            continue;
+          }
+          if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            std::println(stderr, "loop: eventfd read failed: {}", std::strerror(errno));
+          }
+          break;
+        }
+      }
+
+      std::vector<DeferredCallback> pending;
+      {
+        std::scoped_lock lock(deferMutex);
+        pending.swap(deferred);
+        deferNeedsPoll.store(false, std::memory_order_relaxed);
+      }
+
+      for (auto& cb : pending) {
+        if (cb) {
+          cb();
+        }
+      }
+    }
   };
 
   Loop::Loop() : m_impl(std::make_unique<Impl>()) {
@@ -53,9 +96,27 @@ namespace xdpu {
     if (m_impl->epollFd < 0) {
       throw std::runtime_error(std::string("epoll_create1 failed: ") + std::strerror(errno));
     }
+
+    m_impl->deferFd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (m_impl->deferFd < 0) {
+      std::println(stderr, "loop: eventfd failed: {}", std::strerror(errno));
+    } else {
+      m_impl->deferFdId = addFd(m_impl->deferFd, EPOLLIN, [this](uint32_t) { m_impl->drainDeferred(); });
+      if (m_impl->deferFdId == 0) {
+        closeFd(m_impl->deferFd);
+        m_impl->deferFd = -1;
+      }
+    }
   }
 
   Loop::~Loop() {
+    while (m_impl->hasDeferred()) {
+      m_impl->drainDeferred();
+    }
+    {
+      std::scoped_lock lock(m_impl->deferMutex);
+      m_impl->destroying = true;
+    }
     auto timers = std::move(m_impl->timers);
     m_impl->timers.clear();
     auto fds = std::move(m_impl->fds);
@@ -66,7 +127,10 @@ namespace xdpu {
     }
     timers.clear();
     fds.clear();
+    closeFd(m_impl->deferFd);
+    m_impl->deferFd = -1;
     closeFd(m_impl->epollFd);
+    m_impl->epollFd = -1;
   }
 
   int Loop::addFd(int fd, uint32_t events, FdCallback cb) {
@@ -197,12 +261,55 @@ namespace xdpu {
     closeFd(timerFd);
   }
 
+  void Loop::defer(DeferredCallback cb) {
+    if (!cb) {
+      return;
+    }
+
+    int wakeFd = -1;
+    DeferredCallback inlineCb;
+    {
+      std::scoped_lock lock(m_impl->deferMutex);
+      if (m_impl->destroying) {
+        inlineCb = std::move(cb);
+      } else {
+        m_impl->deferred.push_back(std::move(cb));
+        wakeFd = m_impl->deferFd;
+      }
+    }
+
+    if (inlineCb) {
+      inlineCb();
+      return;
+    }
+
+    if (wakeFd < 0) {
+      m_impl->deferNeedsPoll.store(true, std::memory_order_release);
+      return;
+    }
+
+    const uint64_t one = 1;
+    while (::write(wakeFd, &one, sizeof(one)) < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        break;
+      }
+      std::println(stderr, "loop: eventfd write failed: {}", std::strerror(errno));
+      m_impl->deferNeedsPoll.store(true, std::memory_order_release);
+      break;
+    }
+  }
+
   void Loop::run() {
     m_impl->running = true;
 
     while (m_impl->running) {
+      const bool fallbackPending =
+          (m_impl->deferFd < 0 || m_impl->deferNeedsPoll.load(std::memory_order_acquire)) && m_impl->hasDeferred();
       epoll_event events[kMaxEpollEvents]{};
-      const int count = ::epoll_wait(m_impl->epollFd, events, kMaxEpollEvents, -1);
+      const int count = ::epoll_wait(m_impl->epollFd, events, kMaxEpollEvents, fallbackPending ? 0 : -1);
       if (count < 0) {
         if (errno == EINTR) {
           continue;
@@ -222,6 +329,10 @@ namespace xdpu {
         if (callback) {
           callback(events[i].events);
         }
+      }
+
+      if (fallbackPending && m_impl->running) {
+        m_impl->drainDeferred();
       }
     }
 

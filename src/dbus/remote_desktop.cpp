@@ -8,11 +8,13 @@
 #include <cstdint>
 #include <exception>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <sdbus-c++/sdbus-c++.h>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -33,7 +35,7 @@ namespace xdpu {
     constexpr double kMaxWlFixed = 8000000.0;
     constexpr char kRestoreVendor[] = "umbriel-remote-desktop";
     constexpr uint32_t kRestoreVersion = 1;
-    constexpr size_t kRestoreCredentialLimit = 4096;
+    constexpr size_t kRestoreCredentialLength = 64;
     constexpr size_t kSessionLimit = 64;
     constexpr size_t kMaxAppIdLength = 256;
 
@@ -41,6 +43,15 @@ namespace xdpu {
     using FdResponse = sdbus::Result<sdbus::UnixFd>;
 
     bool isValidWlFixed(double value) { return std::isfinite(value) && std::fabs(value) <= kMaxWlFixed; }
+
+    bool isValidRestoreCredential(std::string_view credential) {
+      if (credential.size() != kRestoreCredentialLength) {
+        return false;
+      }
+      return std::ranges::all_of(credential, [](char ch) {
+        return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+      });
+    }
 
     template <typename T>
     bool strictOptionValue(const PortalResults& options, const std::string& key, std::optional<T>& out) {
@@ -89,7 +100,7 @@ namespace xdpu {
           return {};
         }
         auto credential = std::get<2>(tuple).get<std::string>();
-        if (credential.empty() || credential.size() > kRestoreCredentialLimit) {
+        if (!isValidRestoreCredential(credential)) {
           return {};
         }
         return credential;
@@ -546,8 +557,7 @@ namespace xdpu {
             || persistMode > 2
             || persistMode > effectivePersistMode
             || (persistMode == 1 && liveSession->appInstance().empty())
-            || credential.empty()
-            || credential.size() > kRestoreCredentialLimit) {
+            || !isValidRestoreCredential(credential)) {
           finishOnce(2, {}, true);
           return;
         }
@@ -888,7 +898,8 @@ namespace xdpu {
     RemoteDesktopHooks hooks;
     int bridgeTimeoutMs = 5000;
     uint64_t observerId = 0;
-    std::vector<int> deferredTimers;
+    uint64_t nextDeferredId = 1;
+    std::map<uint64_t, std::function<void()>> deferredCallbacks;
     std::set<std::string> transientScopes;
 
     Impl(
@@ -930,26 +941,33 @@ namespace xdpu {
         session->close();
       });
       expireAllTransientScopes();
-      for (const int timer : deferredTimers) {
-        loop.removeTimer(timer);
-      }
-      deferredTimers.clear();
+      deferredCallbacks.clear();
     }
 
     bool isSessionCurrent(const Session& session) const { return session.ownerEpoch() == sessions.ownerEpoch(); }
 
     void defer(std::function<void()> callback) {
-      const auto id = std::make_shared<int>(0);
-      std::weak_ptr<Impl> weak = shared_from_this();
-      *id = loop.addTimer(0, [weak, id, callback = std::move(callback)] {
-        if (const auto self = weak.lock()) {
-          std::erase(self->deferredTimers, *id);
-        }
-        callback();
-      });
-      if (*id != 0) {
-        deferredTimers.push_back(*id);
+      if (!callback) {
+        return;
       }
+      const uint64_t id = nextDeferredId++;
+      deferredCallbacks.emplace(id, std::move(callback));
+      std::weak_ptr<Impl> weak = shared_from_this();
+      loop.defer([weak, id] {
+        const auto self = weak.lock();
+        if (!self) {
+          return;
+        }
+        const auto it = self->deferredCallbacks.find(id);
+        if (it == self->deferredCallbacks.end()) {
+          return;
+        }
+        auto cb = std::move(it->second);
+        self->deferredCallbacks.erase(it);
+        if (cb) {
+          cb();
+        }
+      });
     }
 
     std::shared_ptr<CancellableOperation>

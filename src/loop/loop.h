@@ -18,6 +18,7 @@ namespace xdpu {
 
     using FdCallback = std::function<void(uint32_t events)>;
     using TimerCallback = std::function<void()>;
+    using DeferredCallback = std::function<void()>;
 
     int addFd(int fd, uint32_t events, FdCallback cb);
     void updateFd(int id, uint32_t events);
@@ -25,6 +26,8 @@ namespace xdpu {
 
     int addTimer(int timeoutMs, TimerCallback cb);
     void removeTimer(int id);
+
+    void defer(DeferredCallback cb);
 
     void run();
     void quit();
