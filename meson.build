@@ -223,6 +223,8 @@ if get_option('tests')
     cpp_args: ['-ffunction-sections', '-fdata-sections'] + meson.get_compiler('cpp').get_supported_arguments('-Wno-subobject-linkage'),
     link_args: [
       '-Wl,--gc-sections',
+      '-Wl,--wrap=fcntl',
+      '-Wl,--wrap=fcntl64',
       '-Wl,--wrap=gbm_device_get_format_modifier_plane_count',
       '-Wl,--wrap=gbm_bo_create_with_modifiers2',
       '-Wl,--wrap=gbm_bo_create_with_modifiers',

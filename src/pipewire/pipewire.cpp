@@ -99,7 +99,15 @@ namespace xdpu {
         return -1;
       }
       if (ftruncate(fd, static_cast<off_t>(size)) < 0) {
+        const int err = errno;
         close(fd);
+        errno = err;
+        return -1;
+      }
+      if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK) < 0) {
+        const int err = errno;
+        close(fd);
+        errno = err;
         return -1;
       }
       return fd;
