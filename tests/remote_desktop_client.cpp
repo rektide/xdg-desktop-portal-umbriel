@@ -5,6 +5,7 @@
 #include <array>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <fcntl.h>
@@ -13,9 +14,14 @@
 #include <libei.h>
 #include <map>
 #include <memory>
+#include <pipewire/pipewire.h>
 #include <poll.h>
 #include <print>
 #include <sdbus-c++/sdbus-c++.h>
+#include <spa/buffer/meta.h>
+#include <spa/param/buffers.h>
+#include <spa/param/video/format-utils.h>
+#include <spa/pod/builder.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -53,7 +59,7 @@ namespace {
 
   class Client {
   public:
-    Client() {
+    explicit Client(bool dropEisBeforeHandshake) : m_dropEisBeforeHandshake(dropEisBeforeHandshake) {
       m_bus = sdbus::createSessionBusConnection();
       m_portal = sdbus::createProxy(
           *m_bus, sdbus::ServiceName{"org.freedesktop.portal.Desktop"},
@@ -85,7 +91,13 @@ namespace {
       createSession();
     }
 
-    ~Client() { clearSender(); }
+    ~Client() {
+      clearPipeWire();
+      clearSender();
+      if (m_pwInitialized) {
+        pw_deinit();
+      }
+    }
     Client(const Client&) = delete;
     Client& operator=(const Client&) = delete;
 
@@ -98,16 +110,33 @@ namespace {
         while (m_bus->processPendingEvent()) {
         }
         drainEi();
+        drainPipeWire();
+        if (!m_pwError.empty()) {
+          throw std::runtime_error(m_pwError);
+        }
+        if (m_done) {
+          break;
+        }
+        if (m_waitingForClose && std::chrono::steady_clock::now() >= m_closeDeadline) {
+          throw std::runtime_error("timed out waiting for Session.Closed after dropping EIS FD");
+        }
         const auto busPoll = m_bus->getEventLoopPollData();
-        std::array<pollfd, 3> fds{{
+        std::array<pollfd, 4> fds{{
             {.fd = busPoll.fd, .events = static_cast<short>(busPoll.events), .revents = 0},
-            {.fd = STDIN_FILENO, .events = POLLIN, .revents = 0},
+            {.fd = m_waitingForClose ? -1 : STDIN_FILENO, .events = POLLIN, .revents = 0},
             {.fd = m_sender != nullptr ? ei_get_fd(m_sender) : -1, .events = POLLIN, .revents = 0},
+            {.fd = m_pwLoop != nullptr ? pw_loop_get_fd(m_pwLoop) : -1, .events = POLLIN, .revents = 0},
         }};
         if (poll(fds.data(), fds.size(), 100) < 0 && errno != EINTR) {
           throw std::runtime_error("poll failed");
         }
-        if ((fds[1].revents & POLLIN) != 0) {
+        if ((fds[3].revents & (POLLIN | POLLERR | POLLHUP)) != 0) {
+          drainPipeWire();
+          if (!m_pwError.empty()) {
+            throw std::runtime_error(m_pwError);
+          }
+        }
+        if (!m_waitingForClose && (fds[1].revents & POLLIN) != 0) {
           std::array<char, 2048> bytes{};
           const ssize_t count = read(STDIN_FILENO, bytes.data(), bytes.size());
           if (count > 0) {
@@ -123,9 +152,219 @@ namespace {
           }
         }
       }
+      if (m_dropEisBeforeHandshake) {
+        while (m_bus->processPendingEvent()) {
+        }
+        if (m_sessionClosedCount != 1U) {
+          throw std::runtime_error("expected exactly one Session.Closed signal after dropping EIS FD");
+        }
+      }
     }
 
   private:
+    void clearPipeWire() {
+      if (m_pwStream != nullptr) {
+        spa_hook_remove(&m_pwStreamListener);
+        pw_stream_destroy(m_pwStream);
+        m_pwStream = nullptr;
+      }
+      if (m_pwCore != nullptr) {
+        pw_core_disconnect(m_pwCore);
+        m_pwCore = nullptr;
+      }
+      if (m_pwContext != nullptr) {
+        pw_context_destroy(m_pwContext);
+        m_pwContext = nullptr;
+      }
+      if (m_pwLoop != nullptr) {
+        pw_loop_leave(m_pwLoop);
+        pw_loop_destroy(m_pwLoop);
+        m_pwLoop = nullptr;
+      }
+      m_pwSourceNode = 0;
+      m_pwFrames = 0;
+      m_pwLastWidth = 0;
+      m_pwLastHeight = 0;
+      m_pwLastPixels = {};
+      m_pwInfo = {};
+      m_pwError.clear();
+    }
+
+    void failPipeWire(std::string message) {
+      if (m_pwError.empty()) {
+        m_pwError = std::move(message);
+      }
+    }
+
+    static void pwStateChanged(void* data, pw_stream_state, pw_stream_state state, const char* error) {
+      auto& self = *static_cast<Client*>(data);
+      std::println("pw-state {}", pw_stream_state_as_string(state));
+      if (state == PW_STREAM_STATE_ERROR && self.m_sessionOpen) {
+        self.failPipeWire(error != nullptr ? error : "PipeWire stream error");
+      }
+    }
+
+    static void pwFormatChanged(void* data, uint32_t id, const spa_pod* param) {
+      auto& self = *static_cast<Client*>(data);
+      if (id != SPA_PARAM_Format || param == nullptr) {
+        return;
+      }
+      if (spa_format_video_raw_parse(param, &self.m_pwInfo) < 0) {
+        self.failPipeWire("cannot parse negotiated video format");
+        return;
+      }
+      std::println("pw-format width={} height={}", self.m_pwInfo.size.width, self.m_pwInfo.size.height);
+      std::array<uint8_t, 1024> storage{};
+      spa_pod_builder builder = SPA_POD_BUILDER_INIT(storage.data(), storage.size());
+      const spa_pod* params[]{
+          static_cast<const spa_pod*>(spa_pod_builder_add_object(
+              &builder, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers, SPA_PARAM_BUFFERS_buffers,
+              SPA_POD_CHOICE_RANGE_Int(4, 2, 8), SPA_PARAM_BUFFERS_dataType,
+              SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr))
+          )),
+          static_cast<const spa_pod*>(spa_pod_builder_add_object(
+              &builder, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
+              SPA_PARAM_META_size, SPA_POD_Int(sizeof(spa_meta_header))
+          )),
+      };
+      if (pw_stream_update_params(self.m_pwStream, params, 2) < 0) {
+        self.failPipeWire("cannot negotiate capture buffers");
+      }
+    }
+
+    static void pwProcess(void* data) {
+      auto& self = *static_cast<Client*>(data);
+      pw_buffer* buffer = pw_stream_dequeue_buffer(self.m_pwStream);
+      if (buffer == nullptr) {
+        return;
+      }
+      spa_buffer* spaBuffer = buffer->buffer;
+      if (spaBuffer != nullptr && spaBuffer->n_datas > 0) {
+        const spa_data& pixels = spaBuffer->datas[0];
+        const uint32_t width = self.m_pwInfo.size.width;
+        const uint32_t height = self.m_pwInfo.size.height;
+        if (pixels.data != nullptr
+            && pixels.chunk != nullptr
+            && pixels.chunk->size != 0U
+            && width != 0U
+            && height != 0U
+            && pixels.chunk->stride > 0
+            && (pixels.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) == 0U) {
+          const auto stride = static_cast<uint32_t>(pixels.chunk->stride);
+          const uint64_t required = static_cast<uint64_t>(stride) * (height - 1U) + static_cast<uint64_t>(width) * 4U;
+          if (static_cast<uint64_t>(pixels.chunk->offset) + required > pixels.maxsize) {
+            self.failPipeWire("video frame exceeds mapped buffer");
+          } else {
+            const auto* bytes = static_cast<const uint8_t*>(pixels.data) + pixels.chunk->offset;
+            std::array<uint32_t, 4> actual{};
+            for (uint32_t i = 0; i < actual.size(); ++i) {
+              const uint32_t x = ((i & 1U) != 0U ? 3U : 1U) * width / 4U;
+              const uint32_t y = ((i & 2U) != 0U ? 3U : 1U) * height / 4U;
+              const uint8_t* pixel = bytes + static_cast<size_t>(y) * stride + static_cast<size_t>(x) * 4U;
+              actual[i] = (static_cast<uint32_t>(pixel[2]) << 16U) | (static_cast<uint32_t>(pixel[1]) << 8U) | pixel[0];
+            }
+            const bool nonZero = std::ranges::any_of(actual, [](uint32_t px) { return px != 0U; });
+            ++self.m_pwFrames;
+            if (self.m_pwFrames <= 5U
+                || width != self.m_pwLastWidth
+                || height != self.m_pwLastHeight
+                || actual != self.m_pwLastPixels) {
+              self.m_pwLastWidth = width;
+              self.m_pwLastHeight = height;
+              self.m_pwLastPixels = actual;
+              std::println(
+                  "pw-frame={}x{} number={} node={} pixels={:06x},{:06x},{:06x},{:06x} nonzero={}", width, height,
+                  self.m_pwFrames, self.m_pwSourceNode, actual[0], actual[1], actual[2], actual[3], nonZero ? 1U : 0U
+              );
+            }
+          }
+        }
+      }
+      pw_stream_queue_buffer(self.m_pwStream, buffer);
+    }
+
+    void startPipeWireConsumer(sdbus::UnixFd fd, uint32_t nodeId) {
+      if (!fd.isValid()) {
+        throw std::runtime_error("OpenPipeWireRemote returned an invalid file descriptor");
+      }
+      if (nodeId == 0U || nodeId == PW_ID_ANY) {
+        throw std::runtime_error("consume-pipewire requires a valid stream node id");
+      }
+      clearPipeWire();
+      if (!m_pwInitialized) {
+        pw_init(nullptr, nullptr);
+        m_pwInitialized = true;
+      }
+      m_pwLoop = pw_loop_new(nullptr);
+      if (m_pwLoop == nullptr) {
+        throw std::runtime_error("cannot create PipeWire loop");
+      }
+      pw_loop_enter(m_pwLoop);
+      m_pwContext = pw_context_new(m_pwLoop, nullptr, 0);
+      if (m_pwContext == nullptr) {
+        clearPipeWire();
+        throw std::runtime_error("cannot create PipeWire context");
+      }
+      const int rawFd = fd.release();
+      m_pwCore = pw_context_connect_fd(m_pwContext, rawFd, nullptr, 0);
+      if (m_pwCore == nullptr) {
+        clearPipeWire();
+        throw std::runtime_error("cannot connect to PipeWire over OpenPipeWireRemote FD");
+      }
+      pw_properties* properties = pw_properties_new(
+          PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_MEDIA_ROLE, "Screen", PW_KEY_NODE_NAME,
+          "umbriel-rd-test-consumer", PW_KEY_NODE_WANT_DRIVER, "true", nullptr
+      );
+      m_pwStream = pw_stream_new(m_pwCore, "umbriel-rd-test-consumer", properties);
+      if (m_pwStream == nullptr) {
+        clearPipeWire();
+        throw std::runtime_error("cannot create PipeWire consumer stream");
+      }
+      static const pw_stream_events kStreamEvents{
+          .version = PW_VERSION_STREAM_EVENTS,
+          .destroy = nullptr,
+          .state_changed = pwStateChanged,
+          .control_info = nullptr,
+          .io_changed = nullptr,
+          .param_changed = pwFormatChanged,
+          .add_buffer = nullptr,
+          .remove_buffer = nullptr,
+          .process = pwProcess,
+          .drained = nullptr,
+          .command = nullptr,
+          .trigger_done = nullptr,
+      };
+      m_pwStreamListener = {};
+      pw_stream_add_listener(m_pwStream, &m_pwStreamListener, &kStreamEvents, this);
+      std::array<uint8_t, 1024> storage{};
+      spa_pod_builder builder = SPA_POD_BUILDER_INIT(storage.data(), storage.size());
+      const spa_rectangle preferred{640, 360};
+      const spa_rectangle minimum{1, 1};
+      const spa_rectangle maximum{8192, 8192};
+      const spa_fraction rate{30, 1};
+      const spa_fraction minRate{0, 1};
+      const spa_fraction maxRate{120, 1};
+      const spa_pod* params[]{static_cast<const spa_pod*>(spa_pod_builder_add_object(
+          &builder, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat, SPA_FORMAT_mediaType,
+          SPA_POD_Id(SPA_MEDIA_TYPE_video), SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+          SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(2, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA),
+          SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&preferred, &minimum, &maximum),
+          SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&rate, &minRate, &maxRate)
+      ))};
+      m_pwSourceNode = nodeId;
+      if (pw_stream_connect(m_pwStream, PW_DIRECTION_INPUT, m_pwSourceNode, PW_STREAM_FLAG_MAP_BUFFERS, params, 1)
+          < 0) {
+        clearPipeWire();
+        throw std::runtime_error("cannot connect PipeWire consumer stream");
+      }
+      std::println("pw-consumer-ready node={}", m_pwSourceNode);
+    }
+
+    void drainPipeWire() {
+      if (m_pwLoop != nullptr) {
+        pw_loop_iterate(m_pwLoop, 0);
+      }
+    }
     void clearDevices() {
       if (m_keyboard != nullptr) {
         m_keyboard = ei_device_unref(m_keyboard);
@@ -174,7 +413,12 @@ namespace {
                 .onInterface("org.freedesktop.portal.Session")
                 .call([this](const Dict&) {
                   m_sessionOpen = false;
+                  ++m_sessionClosedCount;
                   std::println("session-closed");
+                  if (m_waitingForClose) {
+                    m_waitingForClose = false;
+                    m_done = true;
+                  }
                 });
             m_sessionOpen = true;
             std::println("ready session={}", m_session.c_str());
@@ -241,7 +485,9 @@ namespace {
         }
         m_sessionOpen = false;
         m_sessionProxy.reset();
+        clearPipeWire();
         clearSender();
+        m_lastStreamNode = 0;
         m_requests.clear();
         createSession();
       } else if (action == "select-devices") {
@@ -300,8 +546,12 @@ namespace {
                   "started devices={} restore={} clipboard={} streams={}", devices,
                   m_lastRestoreToken.empty() ? 0U : 1U, clipboard ? 1U : 0U, streams.size()
               );
+              m_lastStreamNode = 0;
               for (const auto& stream : streams) {
                 const uint32_t nodeId = stream.get<0>();
+                if (m_lastStreamNode == 0U && nodeId != 0U) {
+                  m_lastStreamNode = nodeId;
+                }
                 const auto& props = stream.get<1>();
                 const std::string mappingId =
                     props.contains("mapping_id") ? props.at("mapping_id").get<std::string>() : std::string{};
@@ -328,6 +578,16 @@ namespace {
             .withArguments(m_session, Dict{})
             .storeResultsTo(fd);
         std::println("pipewire-fd ok={}", fd.get() >= 0 ? 1U : 0U);
+      } else if (action == "consume-pipewire") {
+        uint32_t nodeId = m_lastStreamNode;
+        input >> nodeId;
+        sdbus::UnixFd fd;
+        m_portal->callMethod("OpenPipeWireRemote")
+            .onInterface(kScreenCastInterface)
+            .withArguments(m_session, Dict{})
+            .storeResultsTo(fd);
+        std::println("pipewire-fd ok={}", fd.get() >= 0 ? 1U : 0U);
+        startPipeWireConsumer(std::move(fd), nodeId);
       } else if (action == "save-token") {
         std::string path;
         input >> path;
@@ -446,13 +706,30 @@ namespace {
         } catch (const sdbus::Error& err) {
           std::println("notify-error method=NotifyKeyboardKeysym name={}", err.getName().c_str());
         }
-      } else if (action == "connect") {
+      } else if (action == "connect" || action == "connect-drop") {
         sdbus::UnixFd fd;
         m_portal->callMethod("ConnectToEIS")
             .onInterface(kRemoteDesktopInterface)
             .withArguments(m_session, Dict{})
             .storeResultsTo(fd);
         clearSender();
+        if (m_dropEisBeforeHandshake || action == "connect-drop") {
+          if (!fd.isValid()) {
+            throw std::runtime_error("ConnectToEIS returned an invalid file descriptor");
+          }
+          const int rawFd = fd.release();
+          close(rawFd);
+          std::println("eis-dropped-before-handshake");
+          if (m_dropEisBeforeHandshake) {
+            if (!m_sessionOpen) {
+              m_done = true;
+            } else {
+              m_waitingForClose = true;
+              m_closeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            }
+          }
+          return;
+        }
         m_sender = ei_new_sender(nullptr);
         ei_configure_name(m_sender, "Umbriel portal remote desktop test");
         const int ownedFd = dup(fd.get());
@@ -522,6 +799,7 @@ namespace {
         ei_device_stop_emulating(dev);
         std::println("ei-button-sent code={} pressed={}", code, pressed);
       } else if (action == "close") {
+        clearPipeWire();
         if (m_sessionOpen && m_sessionProxy) {
           m_sessionProxy->callMethod("Close").onInterface("org.freedesktop.portal.Session");
           m_sessionOpen = false;
@@ -634,14 +912,36 @@ namespace {
     ei_device* m_keyboard = nullptr;
     ei_device* m_pointerRel = nullptr;
     ei_device* m_pointerAbs = nullptr;
+    bool m_dropEisBeforeHandshake = false;
+    bool m_waitingForClose = false;
+    std::chrono::steady_clock::time_point m_closeDeadline;
+    uint32_t m_sessionClosedCount = 0;
+    uint32_t m_lastStreamNode = 0;
+    bool m_pwInitialized = false;
+    pw_loop* m_pwLoop = nullptr;
+    pw_context* m_pwContext = nullptr;
+    pw_core* m_pwCore = nullptr;
+    pw_stream* m_pwStream = nullptr;
+    spa_hook m_pwStreamListener{};
+    spa_video_info_raw m_pwInfo{};
+    uint32_t m_pwSourceNode = 0;
+    uint64_t m_pwFrames = 0;
+    uint32_t m_pwLastWidth = 0;
+    uint32_t m_pwLastHeight = 0;
+    std::array<uint32_t, 4> m_pwLastPixels{};
+    std::string m_pwError;
     bool m_done = false;
   };
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IOLBF, 0);
   try {
-    Client client;
+    const bool dropEisBeforeHandshake = argc == 2 && std::string_view(argv[1]) == "--drop-eis-before-handshake";
+    if (argc != 1 && !dropEisBeforeHandshake) {
+      throw std::runtime_error("usage: remote-desktop-test-client [--drop-eis-before-handshake]");
+    }
+    Client client(dropEisBeforeHandshake);
     client.run();
     return 0;
   } catch (const std::exception& error) {

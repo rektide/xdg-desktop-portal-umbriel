@@ -83,7 +83,7 @@ RemoteDesktop version 2 supports desktop-wide keyboard and pointer control, both
 
 Permission is enforced by Umbriel. Press **Enter** on a physical keyboard to allow one session. When the application requests persistence (`persist_mode` 1 or 2), physical **R** remembers the input grant for the lifetime shown: while the application runs, or until revoked. Any other non-modifier physical key or pointer click denies the request. Virtual keyboards, XTest, and already-authorized EI devices cannot approve or remember control. Restoring an input-only session with a valid portal restore token skips the prompt; combined sessions still run the monitor chooser and require physical confirmation, and changing or unplugging a selected monitor closes the combined session.
 
-Press **Ctrl+Alt+Escape** on a physical keyboard to stop active or pending remote desktop control immediately and release all held keys and buttons. Session locking, VT/session deactivation, application or portal failure, and `Session.Close` also end remote control. Manage remembered grants and stop active sessions with:
+Press **Ctrl+Alt+Escape** on a physical keyboard to stop live remote desktop sessions and compositor-side pending permission reviews immediately and release all held keys and buttons. `umbriel remote-desktop-revoke all` likewise forgets all remembered grants and stops compositor-side pending reviews and live sessions. Because the backend opens the compositor bridge session only after the monitor chooser finishes, an earlier share-picker window is not yet a pending compositor session and is not closed by `Ctrl+Alt+Escape` or `umbriel remote-desktop-revoke all`; however, any subsequent combined request still requires physical confirmation in Umbriel before control begins. Session locking, VT/session deactivation, application or portal failure, and `Session.Close` also end remote control. Manage remembered grants and stop active sessions with:
 
 ```sh
 umbriel remote-desktop-permissions
@@ -234,7 +234,7 @@ After building both repositories with tests and Umbriel's harness clients enable
 bash tests/remote_desktop.sh build-debug "$PORTAL_BUILD" "$FRONTEND"
 ```
 
-The check verifies protocol XML parity, v2 discovery (`version == 2`, `AvailableDeviceTypes == 3`), input-only sessions without PipeWire, legacy `Notify*` delivery and post-`ConnectToEIS` cutoff, real `libei` sender injection, combined `RemoteDesktop` + `ScreenCast` monitor streams with matching `mapping_id` regions and `OpenPipeWireRemote`, durable restore tokens, `umbriel remote-desktop-permissions` / `remote-desktop-revoke`, and physical `Ctrl+Alt+Escape` emergency stop. It leaves the host compositor and session services unchanged.
+The check verifies protocol XML parity, v2 discovery (`version == 2`, `AvailableDeviceTypes == 3`), input-only sessions without PipeWire, legacy `Notify*` delivery and post-`ConnectToEIS` cutoff, real `libei` sender injection, combined `RemoteDesktop` + `ScreenCast` monitor streams with matching `mapping_id` regions and real PipeWire video frame delivery over the `OpenPipeWireRemote` FD, pre-handshake EIS FD-drop teardown, durable restore tokens, `umbriel remote-desktop-permissions` / `remote-desktop-revoke`, and physical `Ctrl+Alt+Escape` emergency stop. It leaves the host compositor and session services unchanged.
 
 ## License
 

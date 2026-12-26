@@ -211,7 +211,7 @@ if get_option('tests')
   executable(
     'remote-desktop-test-client',
     'tests/remote_desktop_client.cpp',
-    dependencies: [sdbus_dep, libei_test_dep],
+    dependencies: [sdbus_dep, libei_test_dep, pipewire_dep],
   )
 
   buffer_params_test = executable(
