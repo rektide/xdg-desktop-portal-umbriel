@@ -52,6 +52,7 @@ namespace xdpu::picker {
         return request;
       }
 
+      request.screenshot = jsonBool(root, "screenshot");
       request.multiple = jsonBool(root, "multiple");
       request.allowDynamic = jsonBool(root, "allow_dynamic", true);
 

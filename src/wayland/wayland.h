@@ -102,6 +102,8 @@ namespace xdpu {
     bool operator==(const CaptureConstraints&) const = default;
   };
 
+  enum class ChooserPurpose { ScreenCast, Screenshot };
+
   enum class CaptureCursorMode {
     Hidden,
     Embedded,
@@ -152,8 +154,10 @@ namespace xdpu {
     // Compositor-reported focused output, marked `"focused": true` in the chooser request.
     void setFocusedOutput(std::optional<std::string> name);
 
-    std::string
-    buildChooserJson(uint32_t sourceTypes, bool multiple, bool allowRegion = true, bool allowDynamic = true) const;
+    std::string buildChooserJson(
+        uint32_t sourceTypes, bool multiple, ChooserPurpose purpose = ChooserPurpose::ScreenCast,
+        bool allowRegion = true, bool allowDynamic = true
+    ) const;
 
     struct Impl;
     struct CursorCapture;

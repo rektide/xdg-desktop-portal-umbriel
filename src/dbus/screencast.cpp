@@ -1,6 +1,7 @@
 #include "dbus/screencast.h"
 
 #include "config/config.h"
+#include "dbus/output_selection.h"
 #include "dbus/request.h"
 #include "dbus/session.h"
 #include "loop/loop.h"
@@ -296,38 +297,18 @@ namespace xdpu {
       if (outputIt == value.end() || !outputIt->is_string()) {
         return std::nullopt;
       }
-      const OutputInfo* output = findOutput(outputs, outputIt->get<std::string>());
-      if (output == nullptr || output->logicalWidth <= 0 || output->logicalHeight <= 0) {
-        return std::nullopt;
-      }
-      const int32_t x = value.value("x", 0);
-      const int32_t y = value.value("y", 0);
-      const int32_t width = value.value("width", 0);
-      const int32_t height = value.value("height", 0);
-      if (width <= 0 || height <= 0) {
-        return std::nullopt;
-      }
-      const int32_t left = std::clamp(x, 0, output->logicalWidth);
-      const int32_t top = std::clamp(y, 0, output->logicalHeight);
-      const auto right = static_cast<int32_t>(std::min<int64_t>(static_cast<int64_t>(x) + width, output->logicalWidth));
-      const auto bottom =
-          static_cast<int32_t>(std::min<int64_t>(static_cast<int64_t>(y) + height, output->logicalHeight));
-      if (right <= left || bottom <= top) {
+      const auto target = parseOutputSelection(value, outputs);
+      if (!target || !target->region) {
         return std::nullopt;
       }
 
-      Session::Selection selection = selectionForOutput(*output);
-      selection.title = std::format("{} region", output->name);
-      selection.x = output->logicalX + left;
-      selection.y = output->logicalY + top;
-      selection.width = right - left;
-      selection.height = bottom - top;
-      selection.region = CaptureRegion{
-          .x = left,
-          .y = top,
-          .width = selection.width,
-          .height = selection.height,
-      };
+      Session::Selection selection = selectionForOutput(target->output);
+      selection.title = std::format("{} region", target->output.name);
+      selection.x += target->region->x;
+      selection.y += target->region->y;
+      selection.width = target->region->width;
+      selection.height = target->region->height;
+      selection.region = target->region;
       return selection;
     }
 
@@ -580,7 +561,7 @@ namespace xdpu {
         }
 
         std::string input = portal.wayland.buildChooserJson(
-            policy.sourceTypes, policy.multiple, policy.allowRegion, policy.allowDynamic
+            policy.sourceTypes, policy.multiple, ChooserPurpose::ScreenCast, policy.allowRegion, policy.allowDynamic
         );
         input.push_back('\n');
 

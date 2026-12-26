@@ -1298,11 +1298,15 @@ namespace xdpu {
 
   void WaylandContext::setFocusedOutput(std::optional<std::string> name) { m_impl->focusedOutput = std::move(name); }
 
-  std::string
-  WaylandContext::buildChooserJson(uint32_t sourceTypes, bool multiple, bool allowRegion, bool allowDynamic) const {
+  std::string WaylandContext::buildChooserJson(
+      uint32_t sourceTypes, bool multiple, ChooserPurpose purpose, bool allowRegion, bool allowDynamic
+  ) const {
     nlohmann::json request;
+    if (purpose == ChooserPurpose::Screenshot) {
+      request["screenshot"] = true;
+    }
     request["multiple"] = multiple;
-    request["allow_dynamic"] = allowDynamic;
+    request["allow_dynamic"] = allowDynamic && purpose == ChooserPurpose::ScreenCast;
     request["types"] = nlohmann::json::array();
     request["outputs"] = nlohmann::json::array();
     request["windows"] = nlohmann::json::array();
