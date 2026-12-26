@@ -37,6 +37,7 @@ namespace xdpu {
         if (destroyed) {
           return;
         }
+        const auto keepAlive = shared_from_this();
         destroyed = true;
         events = {};
         auto* doomed = std::exchange(proxy, nullptr);
@@ -349,6 +350,10 @@ namespace xdpu {
     umbriel_remote_desktop_session_v1_add_listener(state->proxy, &Impl::SessionState::kListener, state.get());
     m_impl->sessions.emplace(state->id, state);
     m_impl->wayland.flush();
+    if (state->destroyed || !available()) {
+      state->destroy();
+      return nullptr;
+    }
     return std::make_shared<Impl::SessionHandle>(std::move(state));
   }
 

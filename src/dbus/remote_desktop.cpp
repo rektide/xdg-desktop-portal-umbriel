@@ -343,6 +343,7 @@ namespace xdpu {
         if (finished) {
           return;
         }
+        const auto keepAlive = shared_from_this();
         const auto owner = portal.lock();
         const auto liveSession = session.lock();
         const auto liveState = state.lock();
@@ -356,30 +357,44 @@ namespace xdpu {
           return;
         }
 
-        auto bridgeSession = owner->bridge.createSession();
-        if (!bridgeSession) {
+        auto bs = owner->bridge.createSession();
+        if (!bs) {
           finishOnce(2, {}, true);
           return;
         }
-        liveState->attachBridge(std::move(bridgeSession));
+        liveState->attachBridge(bs);
+
+        pendingSerial = liveState->nextSerial();
+        stage = Stage::PreparingInput;
+
+        const auto bridgeStillActive = [&] {
+          return !finished
+              && liveState->bridgeSession == bs
+              && !liveSession->closed()
+              && owner->isSessionCurrent(*liveSession);
+        };
 
         if (effectivePersistMode > 0 || !liveState->restoreCredential.empty()) {
           if (effectivePersistMode == 1 && !liveSession->appInstance().empty()) {
             owner->transientScopes.insert(liveSession->appInstance());
           }
-          liveState->bridgeSession->setPersistence(
-              effectivePersistMode, liveState->restoreCredential, liveSession->appInstance()
-          );
+          bs->setPersistence(effectivePersistMode, liveState->restoreCredential, liveSession->appInstance());
+          if (!bridgeStillActive()) {
+            finishOnce(2, {}, true);
+            return;
+          }
         }
 
         for (const auto& monitor : monitorSnapshot) {
-          liveState->bridgeSession->addMonitor(monitor);
+          bs->addMonitor(monitor);
+          if (!bridgeStillActive()) {
+            finishOnce(2, {}, true);
+            return;
+          }
         }
 
-        pendingSerial = liveState->nextSerial();
-        stage = Stage::PreparingInput;
         // No setup timeout during user review; the compositor drives preparation completion.
-        liveState->bridgeSession->prepare(pendingSerial, liveSession->appId(), liveState->requestedDevices);
+        bs->prepare(pendingSerial, liveSession->appId(), liveState->requestedDevices);
       }
 
       void onPrepared(uint32_t serial, uint32_t status, uint32_t devices) {

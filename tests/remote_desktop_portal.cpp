@@ -295,6 +295,9 @@ namespace {
       keysyms.clear();
     }
 
+    std::function<void(FakeBridgeSession&)> onSetPersistence;
+    std::function<void(FakeBridgeSession&)> onAddMonitor;
+
     void setEvents(xdpu::RemoteDesktopSessionEvents ev) override { events = std::move(ev); }
 
     void setPersistence(uint32_t mode, std::string_view credential, std::string_view instance) override {
@@ -302,9 +305,17 @@ namespace {
       persistMode = mode;
       restoreCredential = std::string(credential);
       appInstance = std::string(instance);
+      if (auto hook = onSetPersistence) {
+        hook(*this);
+      }
     }
 
-    void addMonitor(const xdpu::RemoteDesktopMonitor& monitor) override { monitors.push_back(monitor); }
+    void addMonitor(const xdpu::RemoteDesktopMonitor& monitor) override {
+      monitors.push_back(monitor);
+      if (auto hook = onAddMonitor) {
+        hook(*this);
+      }
+    }
 
     void prepare(uint32_t serial, std::string_view application, uint32_t devices) override {
       lastPrepareSerial = serial;
@@ -351,6 +362,7 @@ namespace {
     std::vector<std::shared_ptr<FakeBridgeSession>> sessions;
     std::vector<std::string> expiredScopes;
     std::map<std::string, xdpu::ResolvedOutput> outputs;
+    std::function<void(FakeBridgeSession&)> onCreateSession;
 
     bool available() const override { return isAvailable; }
 
@@ -359,6 +371,9 @@ namespace {
         return nullptr;
       }
       auto session = std::make_shared<FakeBridgeSession>();
+      if (auto hook = onCreateSession) {
+        hook(*session);
+      }
       sessions.push_back(session);
       return session;
     }
@@ -381,6 +396,7 @@ namespace {
 
   struct Reply {
     bool done = false;
+    int count = 0;
     std::string error;
     uint32_t status = 99;
     Dict results;
@@ -592,6 +608,7 @@ namespace {
             reply->error = error ? std::string(error->getName()) : std::string{};
             reply->status = status;
             reply->results = std::move(results);
+            ++reply->count;
             reply->done = true;
           });
       return reply;
@@ -1506,6 +1523,134 @@ namespace {
       // Do not reply to commit -> timeout fires.
       fx.until([&] { return reply->done; });
       require(reply->status == 2 && bs->destroyed && fx.mockStreams.empty(), "commit timeout must fail and clean up");
+    }
+
+    // 8. Synchronous bridge disconnect during beginPrepareInput (inside setPersistence and inside 1st of 2 addMonitor).
+    {
+      auto* hdmiPtr = reinterpret_cast<wl_output*>(uintptr_t{0x2002});
+      fx.bridge.outputs["HDMI-A-1"] = xdpu::ResolvedOutput{
+          .output = hdmiPtr,
+          .generation = 2,
+          .name = "HDMI-A-1",
+          .x = 1920,
+          .y = 0,
+          .width = 1920,
+          .height = 1080,
+          .logicalSettled = true,
+      };
+
+      const auto startTwoMonitorCombined = [&](const std::string& path, uint32_t persistMode) {
+        require(
+            fx.call(
+                  *fx.proxy, kRemoteDesktop, "CreateSession", sdbus::ObjectPath{fx.handle()}, sdbus::ObjectPath{path},
+                  std::string("app.sync"), Dict{}
+            )
+                    ->status
+                == 0,
+            "CreateSession should succeed"
+        );
+        require(
+            fx.call(
+                  *fx.proxy, kRemoteDesktop, "SelectDevices", sdbus::ObjectPath{fx.handle()}, sdbus::ObjectPath{path},
+                  std::string("app.sync"), Dict{{"persist_mode", sdbus::Variant{persistMode}}}
+            )->status
+                == 0,
+            "SelectDevices should succeed"
+        );
+        require(
+            fx.call(
+                  *fx.proxy, kScreenCast, "SelectSources", sdbus::ObjectPath{fx.handle()}, sdbus::ObjectPath{path},
+                  std::string("app.sync"), Dict{{"multiple", sdbus::Variant{true}}}
+            )->status
+                == 0,
+            "SelectSources should succeed"
+        );
+        return fx.callAsync(
+            *fx.proxy, kRemoteDesktop, "Start", sdbus::ObjectPath{fx.handle()}, sdbus::ObjectPath{path},
+            std::string("app.sync"), std::string{}, Dict{}
+        );
+      };
+
+      // 8a. Synchronous onClosed inside setPersistence().
+      {
+        const std::string path = "/org/freedesktop/portal/desktop/session/1_1/sync_close_persist";
+        const int videoBefore = fx.videoStarts;
+        const size_t prevSessions = fx.bridge.sessions.size();
+        fx.bridge.onCreateSession = [](FakeBridgeSession& session) {
+          session.onSetPersistence = [](FakeBridgeSession& bs) {
+            if (auto cb = bs.events.onClosed) {
+              cb(UMBRIEL_REMOTE_DESKTOP_SESSION_V1_REASON_TRANSPORT);
+            }
+          };
+        };
+
+        auto reply = startTwoMonitorCombined(path, 2U);
+        fx.until([&] { return fx.pendingChooser.has_value(); });
+        auto cb = std::move(fx.pendingChooser->callback);
+        fx.pendingChooser.reset();
+        cb({xdpu::ChooserStatus::Selected, {makeMonitorSelection("DP-1"), makeMonitorSelection("HDMI-A-1")}, false});
+
+        fx.until([&] { return reply->done; });
+        fx.pump();
+        fx.bridge.onCreateSession = {};
+
+        require(
+            reply->count == 1 && reply->error.empty() && reply->status == 2,
+            "sync close in setPersistence must fail once with status 2"
+        );
+        require(fx.bridge.sessions.size() == prevSessions + 1, "expected one bridge session");
+        const auto bs = fx.bridge.latestSession();
+        require(bs->persistenceSet, "setPersistence must have been invoked");
+        require(bs->monitors.empty(), "zero addMonitor calls after synchronous close in setPersistence");
+        require(bs->prepareCount == 0, "zero prepare calls after synchronous close in setPersistence");
+        require(bs->destroyed, "bridge session must be destroyed");
+        require(fx.videoStarts == videoBefore && fx.mockStreams.empty(), "zero streams created on sync close");
+        require(
+            fx.sessions->find(path, "app.sync", xdpu::SessionOwnerKind::RemoteDesktop) == nullptr,
+            "session must be closed after sync close in setPersistence"
+        );
+      }
+
+      // 8b. Synchronous onClosed inside 1st of 2 addMonitor() calls.
+      {
+        const std::string path = "/org/freedesktop/portal/desktop/session/1_1/sync_close_monitor";
+        const int videoBefore = fx.videoStarts;
+        const size_t prevSessions = fx.bridge.sessions.size();
+        fx.bridge.onCreateSession = [](FakeBridgeSession& session) {
+          session.onAddMonitor = [](FakeBridgeSession& bs) {
+            if (bs.monitors.size() == 1) {
+              if (auto cb = bs.events.onClosed) {
+                cb(UMBRIEL_REMOTE_DESKTOP_SESSION_V1_REASON_TRANSPORT);
+              }
+            }
+          };
+        };
+
+        auto reply = startTwoMonitorCombined(path, 0U);
+        fx.until([&] { return fx.pendingChooser.has_value(); });
+        auto cb = std::move(fx.pendingChooser->callback);
+        fx.pendingChooser.reset();
+        cb({xdpu::ChooserStatus::Selected, {makeMonitorSelection("DP-1"), makeMonitorSelection("HDMI-A-1")}, false});
+
+        fx.until([&] { return reply->done; });
+        fx.pump();
+        fx.bridge.onCreateSession = {};
+
+        require(
+            reply->count == 1 && reply->error.empty() && reply->status == 2,
+            "sync close in addMonitor must fail once with status 2"
+        );
+        require(fx.bridge.sessions.size() == prevSessions + 1, "expected one bridge session");
+        const auto bs = fx.bridge.latestSession();
+        require(bs->monitors.size() == 1, "must abort before 2nd addMonitor after synchronous close in 1st addMonitor");
+        require(bs->prepareCount == 0, "zero prepare calls after synchronous close in addMonitor");
+        require(bs->destroyed, "bridge session must be destroyed");
+        require(fx.videoStarts == videoBefore && fx.mockStreams.empty(), "zero streams created on sync close");
+        require(
+            fx.sessions->find(path, "app.sync", xdpu::SessionOwnerKind::RemoteDesktop) == nullptr,
+            "session must be closed after sync close in addMonitor"
+        );
+      }
     }
   }
 
@@ -2888,6 +3033,49 @@ namespace {
     }
     require(srv.expiredScopes.size() == 1 && srv.expiredScopes[0] == ":1.55", "server should receive expire_scope");
     require(srv.sessions[0]->destroyed, "server should receive session destroy");
+
+    // 3. Verify WaylandRemoteDesktopBridge unavailable / flush-disconnect notifies onClosed once and stays safe.
+    {
+      auto sess2 = bridge.createSession();
+      require(sess2 != nullptr, "second bridge session should succeed");
+      int closedCount = 0;
+      uint32_t closedReason = 0;
+      sess2->setEvents({
+          .onPrepared = {},
+          .onGrant = {},
+          .onStarted = {},
+          .onEisFd = {},
+          .onFailed = {},
+          .onClosed = [&](uint32_t reason) {
+            ++closedCount;
+            closedReason = reason;
+            sess2->destroy();
+          },
+      });
+      wl_global_destroy(srv.rdMgrGlobal);
+      srv.rdMgrGlobal = nullptr;
+      for (int i = 0; i < 20 && closedCount == 0; ++i) {
+        pumpBoth();
+      }
+      require(
+          closedCount == 1 && closedReason == UMBRIEL_REMOTE_DESKTOP_SESSION_V1_REASON_TRANSPORT,
+          "global removal must fire onClosed once with transport reason"
+      );
+      require(!bridge.available(), "bridge must become unavailable after global removal");
+      // Post-destroy / post-unavailable writes and destroy must be safe no-ops without double-notify.
+      sess2->addMonitor({
+          .output = resolvedDp1Again->output,
+          .generation = resolvedDp1Again->generation,
+          .mappingId = "DP-1",
+          .x = -1280,
+          .y = 0,
+          .width = 1280,
+          .height = 720,
+      });
+      sess2->prepare(9U, "app.wl", 3U);
+      sess2->destroy();
+      require(closedCount == 1, "post-destroy operations must not double-notify onClosed");
+    }
 
     loop.removeFd(srvWatch);
   }
