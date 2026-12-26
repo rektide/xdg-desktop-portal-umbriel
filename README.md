@@ -2,6 +2,8 @@
 
 An [xdg-desktop-portal](https://github.com/flatpak/xdg-desktop-portal) backend for the [Umbriel](https://github.com/noctalia-dev/umbriel) compositor.
 
+For this fork's experimental [RemoteDesktop v2](#remote-desktop) support, pair `working` with [Umbriel's `working` branch](https://github.com/rektide/umbriel/tree/working). For the remote desktop changes alone, use `remote-desktop` in both forks.
+
 ## Supported interfaces
 
 - `org.freedesktop.impl.portal.GlobalShortcuts` (version 2 when the shortcut editor is installed)
@@ -56,7 +58,7 @@ InputCapture version 2 supports keyboard and pointer capture for input-sharing a
 | Permission persistence and restore tokens       | Supported, with explicit consent for application-lifetime or durable grants |
 | Clipboard sharing                               | Unsupported                                                                 |
 | Touchscreen, tablet, and gesture capture        | Unsupported                                                                 |
-| RemoteDesktop input injection                   | Unsupported by this portal                                                  |
+| RemoteDesktop input injection                   | Use the separate [RemoteDesktop interface](#remote-desktop)                 |
 
 Permission is enforced by Umbriel. Press Enter on a physical keyboard to allow one capture session. When the application requests persistence, physical **R** remembers approval for the lifetime shown: while the application runs, or until revoked. Another non-modifier key or a pointer click denies it. The displayed application label is a claim rather than a verified identity. Restore tokens work for any compatible application, including empty application identifiers; names alone never restore access. Press **Ctrl+Alt+Escape** on a physical keyboard to stop active capture and restore local control. Session close, application or portal failure, locking, and session deactivation also stop capture.
 
